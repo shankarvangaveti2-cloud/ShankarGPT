@@ -1737,16 +1737,26 @@ export default function Home() {
         >
           {!active ? (
             <div className="welcome-wrap welcome-v2">
-              <div className="welcome-kicker hero-in">
-                <span className="welcome-live-dot" aria-hidden="true" />
-                <span suppressHydrationWarning>
-                  {greeting} <span aria-hidden="true">·</span> YOUR SPACE TO THINK
+              <div className="welcome-brand hero-in">
+                <span className="welcome-brand-mark" aria-hidden="true">
+                  S
                 </span>
+                <span className="welcome-brand-name">ShankarGPT</span>
+              </div>
+
+              <div
+                className="welcome-kicker hero-in"
+                style={{ animationDelay: "60ms" }}
+              >
+                <span className="welcome-live-dot" aria-hidden="true" />
+                <span suppressHydrationWarning>{greeting}</span>
+                <span aria-hidden="true">·</span>
+                <span>THINK BEYOND ANSWERS</span>
               </div>
 
               <div
                 className="welcome-orbit hero-in"
-                style={{ animationDelay: "80ms" }}
+                style={{ animationDelay: "120ms" }}
                 aria-hidden="true"
               >
                 <PlasmaCore state={coreState} variant="hero" theme={theme} />
@@ -1754,16 +1764,17 @@ export default function Home() {
 
               <div
                 className="welcome-heading hero-in"
-                style={{ animationDelay: "160ms" }}
+                style={{ animationDelay: "200ms" }}
               >
                 <h1>
-                  What will you
+                  What can I help
                   <br />
-                  figure out <em>today?</em>
+                  you with <em>today?</em>
                 </h1>
                 <p className="welcome-sub">
-                  Learn something difficult. Build something useful. Turn a
-                  half-formed thought into your next big idea.
+                  Think beyond answers. Learn something difficult, build
+                  something useful, and turn a half-formed thought into your
+                  next big idea.
                 </p>
               </div>
 
@@ -1773,7 +1784,7 @@ export default function Home() {
                 aria-label="Suggested ways to get started"
               >
                 <div className="starter-section-head">
-                  <span>EXPLORE YOUR POSSIBILITIES</span>
+                  <span>GETTING STARTED</span>
                   <span>Choose a starting point</span>
                 </div>
 
@@ -1781,7 +1792,7 @@ export default function Home() {
                   {[
                     {
                       label: "01 / LEARN",
-                      title: "Understand anything",
+                      title: "Learn something new",
                       description: "Make complex topics feel simple.",
                       prompt:
                         "Teach me a difficult concept in simple language, using examples and a short quiz to test my understanding.",
@@ -1789,15 +1800,15 @@ export default function Home() {
                     },
                     {
                       label: "02 / BUILD",
-                      title: "Bring an idea to life",
+                      title: "Build a project",
                       description: "Turn an idea into a real project.",
                       prompt:
                         "Help me build a practical project from scratch. Start with an achievable plan, required tools, and step-by-step instructions.",
                       Icon: Hammer,
                     },
                     {
-                      label: "03 / THINK",
-                      title: "Solve a challenge",
+                      label: "03 / SOLVE",
+                      title: "Solve a problem",
                       description: "Break down problems and explore solutions.",
                       prompt:
                         "Help me solve a challenging problem. Break it into smaller parts, compare possible approaches, and explain the solution.",
@@ -1805,7 +1816,7 @@ export default function Home() {
                     },
                     {
                       label: "04 / CREATE",
-                      title: "Create something original",
+                      title: "Create something",
                       description: "Explore ideas, writing and possibilities.",
                       prompt:
                         "Help me create something original. Suggest three distinctive ideas and help me develop the strongest one.",
@@ -1842,7 +1853,7 @@ export default function Home() {
                 style={{ animationDelay: "360ms" }}
               >
                 <span>
-                  <Zap size={13} /> NVIDIA-powered responses
+                  <Zap size={13} /> Intelligent AI assistance
                 </span>
                 <i aria-hidden="true" />
                 <span>
@@ -1938,7 +1949,9 @@ export default function Home() {
           </div>
 
           <p className="disclaimer">
-            ShankarGPT can make mistakes. Verify important information.
+            ShankarGPT can make mistakes — verify important information.
+            Messages are processed by a third-party AI service to generate
+            responses.
           </p>
         </div>
       </section>
@@ -1981,46 +1994,108 @@ export default function Home() {
                   <small>Choose your workspace appearance.</small>
                 </div>
 
-                <button
-                  className="setting-action"
-                  onClick={() =>
-                    setTheme(t => t === "dark" ? "light" : "dark")
-                  }
-                >
-                  {theme === "dark" ? "Dark" : "Light"}
-                </button>
+                <div className="segmented" role="group" aria-label="Theme">
+                  <button
+                    type="button"
+                    className={theme === "dark" ? "active" : ""}
+                    aria-pressed={theme === "dark"}
+                    onClick={() => setTheme("dark")}
+                  >
+                    <Moon size={13} /> Dark
+                  </button>
+                  <button
+                    type="button"
+                    className={theme === "light" ? "active" : ""}
+                    aria-pressed={theme === "light"}
+                    onClick={() => setTheme("light")}
+                  >
+                    <Sun size={13} /> Light
+                  </button>
+                </div>
               </div>
             </div>
 
             <div className="settings-section">
-              <h3>AI provider</h3>
+              <h3>AI preferences</h3>
 
-              <div className="setting-row">
+              <div
+                className="mode-list"
+                role="radiogroup"
+                aria-label="Response mode"
+                onKeyDown={e => {
+                  if (e.key !== "ArrowDown" && e.key !== "ArrowUp") return;
+                  e.preventDefault();
+                  const index = MODEL_OPTIONS.findIndex(
+                    option => option.value === model
+                  );
+                  const step = e.key === "ArrowDown" ? 1 : -1;
+                  const next =
+                    MODEL_OPTIONS[
+                      (index + step + MODEL_OPTIONS.length) %
+                        MODEL_OPTIONS.length
+                    ];
+                  setModel(next.value);
+                  localStorage.setItem("koppugpt-model", next.value);
+                }}
+              >
+                {MODEL_OPTIONS.map(option => (
+                  <button
+                    key={option.value}
+                    type="button"
+                    role="radio"
+                    aria-checked={model === option.value}
+                    className={`mode-option ${
+                      model === option.value ? "active" : ""
+                    }`}
+                    onClick={() => {
+                      setModel(option.value);
+                      localStorage.setItem("koppugpt-model", option.value);
+                    }}
+                  >
+                    <span className="mode-option-copy">
+                      <strong>{option.label}</strong>
+                      <small>{option.description}</small>
+                    </span>
+                    <span className="mode-option-check" aria-hidden="true">
+                      {model === option.value && <Check size={14} />}
+                    </span>
+                  </button>
+                ))}
+              </div>
+
+              <div className="setting-row service-row">
                 <div>
-                  <strong>
-                    {MODEL_OPTIONS.find(option => option.value === model)?.label}
-                  </strong>
+                  <strong>Service status</strong>
                   <small>
                     {apiConfigured === null
-                      ? "Checking configuration…"
+                      ? "Checking the AI service…"
                       : apiConfigured
-                        ? "API key detected on server"
-                        : "API key not configured"}
+                        ? "The AI service is ready to respond."
+                        : "The AI service is temporarily unavailable."}
                   </small>
                 </div>
 
                 <span
                   className={`status-pill ${
-                    apiConfigured ? "ready" : "not-ready"
+                    apiConfigured === null
+                      ? "pending"
+                      : apiConfigured
+                        ? "ready"
+                        : "not-ready"
                   }`}
                 >
-                  {apiConfigured ? "Connected" : "Setup needed"}
+                  {apiConfigured === null
+                    ? "Checking"
+                    : apiConfigured
+                      ? "Ready"
+                      : "Unavailable"}
                 </span>
               </div>
 
               <p className="settings-help">
-                Add NVIDIA_API_KEY to your local .env.local file.
-                The key stays on the server and is never stored in your browser.
+                ShankarGPT connects to an external AI service to generate
+                responses. No account is required, and the service key stays on
+                the server.
               </p>
             </div>
 
@@ -2058,10 +2133,41 @@ export default function Home() {
               </div>
 
               <p className="settings-help">
-                Conversations are stored in this browser using IndexedDB.
-                Clearing browser data can permanently remove them.
-                Local browser storage is not encryption.
+                Conversations live in this browser (IndexedDB). They are not
+                uploaded to a separate conversation database. Export a backup
+                before clearing browser data — removal is permanent.
               </p>
+            </div>
+
+            <div className="settings-section">
+              <h3>Privacy</h3>
+
+              <div className="privacy-list">
+                <div className="privacy-item">
+                  <strong>Your conversations</strong>
+                  <small>
+                    Stored only in this browser. No account, and no separate
+                    conversation database.
+                  </small>
+                </div>
+
+                <div className="privacy-item">
+                  <strong>Generating responses</strong>
+                  <small>
+                    Your messages and recent conversation context are sent to a
+                    third-party AI service for processing. Avoid sharing
+                    sensitive personal data or credentials.
+                  </small>
+                </div>
+
+                <div className="privacy-item">
+                  <strong>Service credentials</strong>
+                  <small>
+                    The AI service key is stored server-side and is never sent
+                    to your browser.
+                  </small>
+                </div>
+              </div>
             </div>
 
             <div className="settings-section danger-section">
@@ -2077,7 +2183,7 @@ export default function Home() {
             </div>
 
             <div className="settings-footer">
-              ShankarGPT · Version 1.0.0 · Think beyond answers.
+              ShankarGPT · Created by Shankar Vangaveti · Think beyond answers.
             </div>
           </section>
         </div>

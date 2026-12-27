@@ -657,6 +657,67 @@ test("assistant messages render no model name or model-details UI", async () => 
   assert.ok(source.includes("fallbackUsed"));
 });
 
+test("user-facing UI carries ShankarGPT branding and no provider branding", () => {
+  const page = readFileSync(
+    pathMod.join(process.cwd(), "app", "page.tsx"),
+    "utf8"
+  );
+  const layout = readFileSync(
+    pathMod.join(process.cwd(), "app", "layout.tsx"),
+    "utf8"
+  );
+
+  // Provider branding must not appear in ordinary UI copy. (Internal
+  // comments and server-side config keep their real names.)
+  for (const marker of [
+    "NVIDIA-powered responses",
+    "AI provider",
+    "API key detected on server",
+    "API key not configured",
+    "NVIDIA_API_KEY",
+    "Setup needed",
+    "YOUR SPACE TO THINK",
+    "powered by NVIDIA",
+  ]) {
+    assert.equal(
+      page.includes(marker),
+      false,
+      `provider branding still present in UI: ${marker}`
+    );
+  }
+  assert.equal(layout.includes("NVIDIA"), false);
+
+  // Product identity.
+  for (const marker of [
+    "ShankarGPT",
+    "Think beyond answers",
+    "What can I help",
+    "Intelligent AI assistance",
+    "Service status",
+    "AI preferences",
+    "Privacy",
+    "Shankar Vangaveti",
+  ]) {
+    assert.ok(
+      page.includes(marker),
+      `expected branding marker missing from UI: ${marker}`
+    );
+  }
+
+  // The four starter prompts keep their product-facing names.
+  for (const title of [
+    "Learn something new",
+    "Build a project",
+    "Solve a problem",
+    "Create something",
+  ]) {
+    assert.ok(page.includes(title), `starter prompt missing: ${title}`);
+  }
+
+  // Privacy disclosure stays accurate and non-provider-specific.
+  assert.ok(page.includes("third-party AI service"));
+});
+
 test("sandbox docker args are locked down and contain no secrets", () => {
   const args = buildDockerArgs({
     image: "node:22-alpine",
