@@ -487,7 +487,7 @@ test("system prompt keeps identity but has no name-triggered special rules", () 
   assert.equal(SYSTEM_PROMPT.includes("KOPPUGPT"), false);
   assert.ok(SYSTEM_PROMPT.includes("Shankar Vangaveti"));
   assert.ok(SYSTEM_PROMPT.includes("Think beyond answers"));
-  assert.ok(SYSTEM_PROMPT.includes("NVIDIA provides"));
+  assert.equal(SYSTEM_PROMPT.includes("NVIDIA"), false);
   assert.equal(SYSTEM_PROMPT.includes("SPECIAL KEYWORD"), false);
   assert.equal(SYSTEM_PROMPT.toLowerCase().includes("kuthalo"), false);
   assert.equal(SYSTEM_PROMPT.includes("Badri"), false);
@@ -650,7 +650,7 @@ test("assistant messages render no model name or model-details UI", async () => 
   assert.ok(source.includes("onCopy={copy}"));
   assert.ok(source.includes("onRegenerate={regenerate}"));
   assert.ok(source.includes("onEditUser={editAndResend}"));
-  assert.ok(source.includes('aria-label="Choose ShankarGPT model"'));
+  assert.ok(source.includes('aria-label="Choose ShankarGPT response mode"'));
 
   // Internal metadata plumbing remains.
   assert.ok(source.includes("reportedModelId"));

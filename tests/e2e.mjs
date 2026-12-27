@@ -596,10 +596,11 @@ try {
   const body404 = await res404.json();
   check("upstream 404 surfaces as 404", res404.status === 404);
   check(
-    "404 names the unavailable model + ID",
+    "404 error is neutral and does not expose infrastructure details",
     typeof body404.error === "string" &&
-      body404.error.includes("z-ai/glm-5.3-flash") &&
-      body404.error.includes("unavailable")
+      body404.error.includes("unavailable") &&
+      !body404.error.includes("NVIDIA") &&
+      !body404.error.includes("z-ai/glm-5.3-flash")
   );
   check(
     "404 attribution via header + body",
@@ -635,6 +636,12 @@ try {
     check(
       `upstream ${marker}: exactly one upstream call (no fallback)`,
       receivedModels.length === callsBefore + 1
+    );
+    check(
+      `upstream ${marker}: error copy stays provider-neutral`,
+      typeof body.error === "string" &&
+        !body.error.includes("NVIDIA") &&
+        !body.error.includes("qwen/qwen4-35b-a3b")
     );
   }
 
@@ -867,6 +874,12 @@ try {
       res.headers.get("x-shankargpt-model-id") === "z-ai/glm-5.3-flash" &&
         body.modelId === "z-ai/glm-5.3-flash"
     );
+    check(
+      "504 error copy stays provider-neutral",
+      typeof body.error === "string" &&
+        !body.error.includes("NVIDIA") &&
+        !body.error.includes("z-ai/glm-5.3-flash")
+    );
     await new Promise(r => setTimeout(r, 300));
     const phaseLogged = appLog
       .split("\n")
@@ -1023,6 +1036,13 @@ try {
         JSON.stringify(receivedModels.slice(callsG)) ===
           JSON.stringify(["z-ai/glm-5.3-flash", "qwen/qwen4-35b-a3b"]),
       `status=${resG.status} elapsed=${elapsedG}ms body=${JSON.stringify(bodyG)}`
+    );
+    check(
+      "fallback timeout error copy stays provider-neutral",
+      typeof bodyG.error === "string" &&
+        !bodyG.error.includes("NVIDIA") &&
+        !bodyG.error.includes("qwen/qwen4-35b-a3b") &&
+        !bodyG.error.includes("z-ai/glm-5.3-flash")
     );
     await stopApp();
   }

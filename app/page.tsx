@@ -1001,7 +1001,7 @@ export default function Home() {
       // a newer conversation state or IndexedDB entry.
       if (isCurrentRequest(conversationId, seq, controller)) {
         await persist(
-          snapshot(answer || "The model returned an empty response.")
+          snapshot(answer || "ShankarGPT returned an empty response.")
         );
       }
 
@@ -1424,7 +1424,7 @@ export default function Home() {
 
           <button
             className="icon-button sidebar-toggle"
-            aria-label="Collapse sidebar"
+            aria-label={sidebarOpen ? "Collapse sidebar" : "Expand sidebar"}
             onClick={() => setSidebarOpen(!sidebarOpen)}
           >
             <ChevronLeft size={17} />
@@ -1700,7 +1700,7 @@ export default function Home() {
                   modelRef.current = nextModel;
                   localStorage.setItem("koppugpt-model", nextModel);
                 }}
-                aria-label="Choose ShankarGPT model"
+                aria-label="Choose ShankarGPT response mode"
               >
                 {MODEL_OPTIONS.map(option => (
                   <option key={option.value} value={option.value}>
