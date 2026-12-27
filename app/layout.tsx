@@ -4,11 +4,11 @@ import "./globals.css";
 export const metadata: Metadata = {
   title: "ShankarGPT — Think beyond answers",
   description:
-    "ShankarGPT is a thoughtful AI workspace powered by NVIDIA, created by Shankar Vangaveti.",
+    "ShankarGPT is a thoughtful AI workspace created by Shankar Vangaveti.",
   openGraph: {
     title: "ShankarGPT — Think beyond answers",
     description:
-      "A thoughtful AI workspace powered by NVIDIA, created by Shankar Vangaveti.",
+      "ShankarGPT is a thoughtful AI workspace created by Shankar Vangaveti. Think beyond answers.",
     siteName: "ShankarGPT",
     type: "website",
   },

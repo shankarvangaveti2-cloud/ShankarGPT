@@ -202,7 +202,7 @@ export async function POST(request: NextRequest) {
 
   if (!process.env.NVIDIA_API_KEY) {
     return Response.json(
-      { error: "NVIDIA API key is not configured." },
+      { error: "The AI service is temporarily unavailable." },
       { status: 503 }
     );
   }
@@ -271,7 +271,7 @@ export async function POST(request: NextRequest) {
   phaseTimings.routeMs = Date.now() - routeStartedAt;
   if (!resolved) {
     return Response.json(
-      { error: "Unknown model. Please choose a model and try again." },
+      { error: "Please choose a response mode and try again." },
       { status: 400 }
     );
   }
@@ -474,11 +474,11 @@ export async function POST(request: NextRequest) {
   const canFallback = (retryable: boolean) =>
     requestedMode === "auto" && !fallbackUsed && retryable && !clientCancelled;
 
+  // Keep fallback attribution in headers, response metadata and logs.
+  // Error copy shown in the chat stays product-neutral and never names
+  // the upstream model or infrastructure.
   const fallbackDisclosure = () =>
-    fallbackUsed
-      ? ` Auto already retried once with the ${selectedModel.displayName} ` +
-        `model after ${fallbackFromModelId} failed before responding.`
-      : "";
+    fallbackUsed ? " A retry was already attempted." : "";
 
   // --- SSE tap (shared by the pre-content pull and the stream) -----
   // Observation-only: bytes are proxied to the client unchanged,
@@ -760,19 +760,17 @@ export async function POST(request: NextRequest) {
         clearTimers();
 
         let message =
-          "The NVIDIA service could not complete this request.";
+          "Unable to generate a response. Please try again.";
 
         if (status === 401 || status === 403) {
-          message = "NVIDIA rejected the API key. Check your server configuration.";
+          message = "The AI service is temporarily unavailable.";
         } else if (status === 429) {
-          message = "NVIDIA rate limit reached. Wait a moment and try again.";
+          message = "Too many requests. Please wait a moment and try again.";
         } else if (status === 404) {
-          // Name the exact model that could not be reached so an
-          // unavailable/inaccessible model is never mistaken for success
-          // (or for a fallback model).
+          // Report the mode-level failure without exposing the internal
+          // model ID or provider name in the chat.
           message =
-            `The ${selectedModel.displayName} model (${selectedModel.id}) ` +
-            `is unavailable or not accessible for this API key.`;
+            "This response mode is temporarily unavailable. Please try another mode.";
         }
         message += fallbackDisclosure();
 
@@ -818,7 +816,7 @@ export async function POST(request: NextRequest) {
         return Response.json(
           {
             error:
-              "NVIDIA returned an empty response stream." +
+              "Unable to generate a response. Please try again." +
               fallbackDisclosure(),
             ...attributionJson(selectedModel, attribution()),
           },
@@ -916,8 +914,7 @@ export async function POST(request: NextRequest) {
         return Response.json(
           {
             error:
-              `The ${selectedModel.displayName} ` +
-              `(${selectedModel.id}) request timed out. Please try again.` +
+              "Unable to generate a response. Please try again." +
               fallbackDisclosure(),
             ...attributionJson(selectedModel, attribution()),
           },
@@ -934,7 +931,7 @@ export async function POST(request: NextRequest) {
       return Response.json(
         {
           error:
-            "The NVIDIA stream failed before producing an answer. Please try again." +
+            "Unable to generate a response. Please try again." +
             fallbackDisclosure(),
           ...attributionJson(selectedModel, attribution()),
         },
@@ -1077,8 +1074,7 @@ export async function POST(request: NextRequest) {
       return Response.json(
         {
           error:
-            `The ${selectedModel.displayName} ` +
-            `(${selectedModel.id}) request timed out. Please try again.` +
+            "Unable to generate a response. Please try again." +
             fallbackDisclosure(),
           ...attributionJson(selectedModel, attribution()),
         },
@@ -1092,7 +1088,7 @@ export async function POST(request: NextRequest) {
     return Response.json(
       {
         error:
-          "Could not connect to NVIDIA. Please try again." +
+          "The AI service is temporarily unavailable." +
           fallbackDisclosure(),
         ...attributionJson(selectedModel, attribution()),
       },
