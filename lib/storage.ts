@@ -285,6 +285,7 @@ function sanitizeMessage(value: unknown): Message {
       value.fallbackFromModelId,
       200
     ),
+    needsRegeneration: optionalBoolean(value.needsRegeneration),
   };
 }
 
@@ -337,6 +338,13 @@ function sanitizeConversation(value: unknown): Conversation {
     invalidImport();
   }
   if (
+    value.titleSource !== undefined &&
+    value.titleSource !== "auto" &&
+    value.titleSource !== "manual"
+  ) {
+    invalidImport();
+  }
+  if (
     value.folderId !== undefined &&
     value.folderId !== null &&
     typeof value.folderId !== "string"
@@ -352,6 +360,7 @@ function sanitizeConversation(value: unknown): Conversation {
   return {
     id: validId(value.id),
     title: value.title.slice(0, MAX_IMPORT_TITLE_CHARS),
+    titleSource: value.titleSource,
     messages,
     createdAt: validTimestamp(value.createdAt),
     updatedAt: validTimestamp(value.updatedAt),

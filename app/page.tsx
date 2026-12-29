@@ -10,6 +10,7 @@ import {
 } from "lucide-react";
 import PlasmaCore from "@/components/PlasmaCore";
 import type { PlasmaCoreState } from "@/components/PlasmaCore";
+import InlineEditForm from "@/components/InlineEditForm";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import type { Conversation, Message, Folder } from "@/types/chat";
@@ -20,6 +21,17 @@ import {
   saveFolder, replaceDatabase, clearDatabase
 } from "@/lib/storage";
 import type { FolderView } from "@/lib/storage";
+import {
+  generateConversationTitle,
+  MAX_CONVERSATION_TITLE_LENGTH,
+  limitConversationTitle,
+  normalizeConversationTitle,
+} from "@/lib/titles";
+import {
+  editUserMessage,
+  firstRegenerationIndex,
+  withoutStaleResponses,
+} from "@/lib/conversationEditing";
 
 // "auto" is the default for new users: the server routes each request
 // to a category deterministically (lib/ai/models.ts (Auto routing section)). A saved manual
@@ -49,6 +61,11 @@ const now = () => Date.now();
 const compareConversations = (a: Conversation, b: Conversation) =>
   Number(b.pinned ?? false) - Number(a.pinned ?? false) ||
   b.updatedAt - a.updatedAt;
+
+const canUseAutomaticTitle = (conversation: Conversation) =>
+  // Records created before title provenance cannot be trusted to distinguish
+  // an old generated title from a manually chosen one. Preserve those titles.
+  conversation.titleSource === "auto";
 
 const formatConversationDate = (timestamp?: number) => {
   if (!Number.isFinite(timestamp)) return "Date unavailable";
@@ -190,30 +207,51 @@ const MessageArticle = memo(function MessageArticle({
   m: Message;
   isCopied: boolean;
   onCopy: (id: string, content: string) => void;
-  onEditUser: (id: string, content: string) => void;
+  onEditUser: (id: string, content: string) => Promise<boolean>;
   onRegenerate: (id: string) => void;
   readOnly: boolean;
 }) {
+  const [editing, setEditing] = useState(false);
+
   return (
-        <article
-          className={`message ${m.role}`}
-          key={m.id}
-        >
-          <div className="message-avatar">
-            {m.role === "user" ? "Y" : "S"}
+    <article
+      className={`message ${m.role} ${m.needsRegeneration ? "needs-regeneration" : ""}`}
+      key={m.id}
+    >
+      <div className="message-avatar">
+        {m.role === "user" ? "Y" : "S"}
+      </div>
+
+      <div className="message-body">
+        <div className="message-meta">
+          {m.role === "user" ? "YOU" : "ShankarGPT"}
+
+          {m.status === "streaming" && (
+            <span className="streaming-label">
+              <i /> THINKING
+            </span>
+          )}
+        </div>
+
+        {m.role === "assistant" && m.needsRegeneration && (
+          <div className="regeneration-notice" role="status">
+            <RotateCw size={13} />
+            <span>Needs regeneration — based on an earlier message.</span>
           </div>
+        )}
 
-          <div className="message-body">
-            <div className="message-meta">
-              {m.role === "user" ? "YOU" : "ShankarGPT"}
-
-              {m.status === "streaming" && (
-                <span className="streaming-label">
-                  <i /> THINKING
-                </span>
-              )}
-            </div>
-
+        {m.role === "user" && editing && !readOnly ? (
+          <InlineEditForm
+            initialValue={m.content}
+            multiline
+            label="Edit message"
+            saveLabel="Save edit"
+            cancelLabel="Cancel edit"
+            onSave={content => onEditUser(m.id, content)}
+            onClose={() => setEditing(false)}
+          />
+        ) : (
+          <>
             <div className="markdown">
               <ReactMarkdown
                 remarkPlugins={[remarkGfm]}
@@ -240,7 +278,11 @@ const MessageArticle = memo(function MessageArticle({
 
             {!readOnly && m.role === "user" && (
               <div className="message-actions">
-                <button onClick={() => onEditUser(m.id, m.content)}>
+                <button
+                  type="button"
+                  title="Edit message"
+                  onClick={() => setEditing(true)}
+                >
                   <Pencil size={13} /> Edit
                 </button>
               </div>
@@ -256,15 +298,21 @@ const MessageArticle = memo(function MessageArticle({
                 </button>
 
                 {!readOnly && m.status !== "streaming" && (
-                  <button onClick={() => onRegenerate(m.id)}>
+                  <button
+                    type="button"
+                    title={m.needsRegeneration ? "Regenerate this response and later turns" : "Regenerate response"}
+                    onClick={() => onRegenerate(m.id)}
+                  >
                     <RotateCw size={13} />
                     {m.status === "error" ? "Retry" : "Regenerate"}
                   </button>
                 )}
               </div>
             )}
-          </div>
-        </article>
+          </>
+        )}
+      </div>
+    </article>
   );
 });
 
@@ -307,7 +355,6 @@ export default function Home() {
   // Conversation actions menu / inline rename / delete confirmation.
   const [openMenuId, setOpenMenuId] = useState<string | null>(null);
   const [renamingId, setRenamingId] = useState<string | null>(null);
-  const [renameDraft, setRenameDraft] = useState("");
   const [confirmDelete, setConfirmDelete] =
     useState<Conversation | "all" | null>(null);
   const [confirmArchivedDelete, setConfirmArchivedDelete] =
@@ -353,7 +400,6 @@ export default function Home() {
   const folderDialogRef = useRef<FolderDialogState>(null);
   const moveDialogRef = useRef<string | null>(null);
   const openMenuIdRef = useRef<string | null>(null);
-  const renameCancelRef = useRef(false);
   const folderDialogId = useId();
   const folderSavingRef = useRef(false);
   const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -1435,6 +1481,14 @@ export default function Home() {
     // React has re-rendered the previous send.
     if (activeId && streamingRef.current.has(activeId)) return;
 
+    const staleIndex = active ? firstRegenerationIndex(active.messages) : -1;
+    if (staleIndex >= 0) {
+      setNotice(
+        "Later responses need regeneration. Select Regenerate on a marked response before sending a new message."
+      );
+      return;
+    }
+    const contextMessages = active ? active.messages : [];
     setNotice("");
 
     const userMessage: Message = {
@@ -1452,11 +1506,17 @@ export default function Home() {
       status: "streaming"
     };
 
+    const hasUserMessage = active?.messages.some(message => message.role === "user");
+    const shouldGenerateTitle = Boolean(
+      active && !hasUserMessage && canUseAutomaticTitle(active)
+    );
     const base: Conversation = active
       ? {
           ...active,
+          title: shouldGenerateTitle ? generateConversationTitle(content) : active.title,
+          titleSource: shouldGenerateTitle ? "auto" : active.titleSource,
           messages: [
-            ...active.messages,
+            ...contextMessages,
             userMessage,
             assistantMessage
           ],
@@ -1464,9 +1524,8 @@ export default function Home() {
         }
       : {
           id: uid(),
-          title:
-            content.slice(0, 48) +
-            (content.length > 48 ? "…" : ""),
+          title: generateConversationTitle(content),
+          titleSource: "auto",
           messages: [userMessage, assistantMessage],
           createdAt: now(),
           updatedAt: now()
@@ -1489,7 +1548,16 @@ export default function Home() {
         setNotice("Restore this archived conversation before regenerating.");
         return;
       }
-      const idx = conv.messages.findIndex(m => m.id === assistantId);
+      const requestedIndex = conv.messages.findIndex(m => m.id === assistantId);
+      if (requestedIndex < 1 || conv.messages[requestedIndex].role !== "assistant") return;
+
+      // If several responses were invalidated by an edit, regenerate from
+      // the earliest stale response and discard later turns. This keeps the
+      // request context consistent with the edited user message.
+      const staleIndex = firstRegenerationIndex(conv.messages);
+      const idx = staleIndex >= 0 && staleIndex <= requestedIndex
+        ? staleIndex
+        : requestedIndex;
       if (idx < 1 || conv.messages[idx].role !== "assistant") return;
       if (conv.messages[idx - 1].role !== "user") return;
 
@@ -1501,10 +1569,11 @@ export default function Home() {
         createdAt: now(),
         status: "streaming"
       };
+      const contextMessages = withoutStaleResponses(conv.messages.slice(0, idx));
       await startGeneration(
         {
           ...conv,
-          messages: [...conv.messages.slice(0, idx), assistantMessage],
+          messages: [...contextMessages, assistantMessage],
           updatedAt: now()
         },
         assistantMessage
@@ -1517,54 +1586,85 @@ export default function Home() {
     []
   );
 
-  // Edit a user message and resend: everything from that message onward
-  // (including its old answer) is replaced by the edited exchange.
+  // Save an inline user-message edit without starting a request. Later
+  // responses remain visible but are explicitly marked for regeneration.
   const editAndResend = useCallback(
-    async (userId: string, currentContent: string) => {
+    async (userId: string, content: string): Promise<boolean> => {
       const conversationId = activeIdRef.current;
-      if (!conversationId || streamingRef.current.has(conversationId)) return;
+      if (!conversationId || streamingRef.current.has(conversationId)) {
+        setNotice("Wait for the current response to finish before editing.");
+        return false;
+      }
       const conv = conversationsRef.current.find(c => c.id === conversationId);
-      if (!conv) return;
+      if (!conv) return false;
       if (conv.archived) {
         setNotice("Restore this archived conversation before editing.");
-        return;
+        return false;
       }
-      const idx = conv.messages.findIndex(m => m.id === userId);
-      if (idx < 0 || conv.messages[idx].role !== "user") return;
+      if (!content.trim()) {
+        setNotice("Message cannot be empty.");
+        return false;
+      }
 
-      const edited = window.prompt("Edit message", currentContent);
-      if (edited === null) return;
-      const content = edited.trim();
-      if (!content || content === currentContent.trim()) return;
+      const targetIndex = conv.messages.findIndex(message => message.id === userId);
+      const existingStaleIndex = firstRegenerationIndex(conv.messages);
+      if (existingStaleIndex >= 0 && targetIndex > existingStaleIndex) {
+        setNotice("Regenerate or discard the earlier stale response before editing a later message.");
+        return false;
+      }
 
-      setNotice("");
-      const userMessage: Message = {
-        id: uid(),
-        role: "user",
-        content,
-        createdAt: now()
-      };
-      const assistantMessage: Message = {
-        id: uid(),
-        role: "assistant",
-        content: "",
-        createdAt: now(),
-        status: "streaming"
-      };
-      await startGeneration(
-        {
-          ...conv,
-          messages: [
-            ...conv.messages.slice(0, idx),
-            userMessage,
-            assistantMessage
-          ],
-          updatedAt: now()
-        },
-        assistantMessage
+      const result = editUserMessage(conv.messages, userId, content);
+      if (!result.edited) return false;
+
+      const firstUserIndex = conv.messages.findIndex(message => message.role === "user");
+      const firstUser = conv.messages[firstUserIndex];
+      const isFirstUserMessage = firstUser?.id === userId;
+      const shouldRetitle = Boolean(
+        isFirstUserMessage && firstUser &&
+        canUseAutomaticTitle(conv)
       );
+      const title = shouldRetitle ? generateConversationTitle(content) : conv.title;
+      const titleSource = shouldRetitle ? "auto" : conv.titleSource;
+      const updatedAt = now();
+      const next: Conversation = {
+        ...conv,
+        title,
+        titleSource,
+        messages: result.messages,
+        updatedAt,
+      };
+
+      // Update the view immediately, then persist the same complete record.
+      updateConversationInView(conv.id, {
+        title,
+        titleSource,
+        messages: result.messages,
+        updatedAt,
+      });
+      const saved = await persist(next, { updateView: false });
+      if (!saved) {
+        updateConversationInView(conv.id, {
+          title: conv.title,
+          titleSource: conv.titleSource,
+          messages: conv.messages,
+          updatedAt: conv.updatedAt,
+        });
+        setNotice("The edit could not be saved. Your previous message was restored.");
+        return false;
+      }
+
+      if (result.staleResponses > 0) {
+        setNotice(
+          `Message edited. ${result.staleResponses} later response${result.staleResponses === 1 ? "" : "s"} marked for regeneration. Select Regenerate when ready; no request was sent.`
+        );
+      } else {
+        setNotice("Message edited and saved.");
+      }
+      showToast("Message edited");
+      return true;
     },
-    // eslint-disable-next-line react-hooks/exhaustive-deps
+    // The callback reads the same refs and setters as the existing generation
+    // callbacks, so keeping it stable avoids re-rendering every message row.
     []
   );
 
@@ -1772,16 +1872,45 @@ export default function Home() {
   const latestConversation = (c: Conversation) =>
     conversationsRef.current.find(x => x.id === c.id) ?? c;
 
-  const commitRename = async (c: Conversation) => {
-    const title = renameDraft.trim().slice(0, 80);
-    setRenamingId(null);
-    if (title && title !== c.title) {
-      await persist({
-        ...latestConversation(c),
-        title,
-        updatedAt: now()
-      });
+  const commitRename = async (
+    conversation: Conversation,
+    rawTitle: string
+  ): Promise<boolean> => {
+    const title = limitConversationTitle(
+      normalizeConversationTitle(rawTitle)
+    );
+    if (!title) {
+      setNotice("Title cannot be empty.");
+      return false;
     }
+
+    const latest = latestConversation(conversation);
+    if (title === latest.title && latest.titleSource === "manual") return true;
+
+    const previous = {
+      title: latest.title,
+      titleSource: latest.titleSource,
+      updatedAt: latest.updatedAt,
+    };
+    const updatedAt = now();
+    updateConversationInView(latest.id, {
+      title,
+      titleSource: "manual",
+      updatedAt,
+    });
+
+    const saved = await persist(
+      { ...latest, title, titleSource: "manual", updatedAt },
+      { updateView: false }
+    );
+    if (!saved) {
+      updateConversationInView(latest.id, previous);
+      setNotice("The title could not be saved. Your previous title was restored.");
+      return false;
+    }
+
+    showToast("Conversation renamed");
+    return true;
   };
 
   const togglePin = async (c: Conversation) => {
@@ -2152,33 +2281,17 @@ export default function Home() {
                   data-conv-menu={c.id}
                 >
                   {renamingId === c.id ? (
-                    <form
+                    <InlineEditForm
+                      key={c.id}
                       className="rename-form"
-                      onSubmit={e => {
-                        e.preventDefault();
-                        void commitRename(c);
-                      }}
-                    >
-                      <input
-                        value={renameDraft}
-                        autoFocus
-                        onChange={e => setRenameDraft(e.target.value)}
-                        onFocus={e => e.target.select()}
-                        onBlur={() => {
-                          if (!renameCancelRef.current) {
-                            void commitRename(c);
-                          }
-                          renameCancelRef.current = false;
-                        }}
-                        onKeyDown={e => {
-                          if (e.key === "Escape") {
-                            renameCancelRef.current = true;
-                            setRenamingId(null);
-                          }
-                        }}
-                        aria-label="Conversation title"
-                      />
-                    </form>
+                      initialValue={c.title}
+                      label="Conversation title"
+                      saveLabel="Save title"
+                      cancelLabel="Cancel rename"
+                      maxLength={MAX_CONVERSATION_TITLE_LENGTH}
+                      onSave={title => commitRename(c, title)}
+                      onClose={() => setRenamingId(null)}
+                    />
                   ) : (
                     <>
                       <button
@@ -2223,7 +2336,6 @@ export default function Home() {
                             autoFocus
                             onClick={() => {
                               setOpenMenuId(null);
-                              setRenameDraft(c.title);
                               setRenamingId(c.id);
                             }}
                           >
