@@ -803,3 +803,115 @@ test("sandbox cleans up temporary directories after execution", async () => {
   const after = readdirSync(tmpdir()).filter(n => n.startsWith(prefix) && !before.has(n));
   assert.deepEqual(after, []);
 });
+
+const folderChat = (id, folderId, content = id) => ({
+  id,
+  title: `Conversation ${id}`,
+  messages: [
+    { id: `${id}-user`, role: "user", content, createdAt: 1 },
+    { id: `${id}-assistant`, role: "assistant", content: `Answer to ${content}`, createdAt: 2 },
+  ],
+  createdAt: 1,
+  updatedAt: 2,
+  folderId,
+});
+
+test("folder names are trimmed, validated, and unique case-insensitively", () => {
+  const folders = [
+    { id: "work", name: "Work", createdAt: 1 },
+    { id: "personal", name: "Personal", createdAt: 2 },
+  ];
+  assert.equal(storage.normalizeFolderName("  Project   Alpha  "), "Project Alpha");
+  assert.equal(storage.getFolderNameError("   ", folders), "empty");
+  assert.equal(storage.getFolderNameError(" work ", folders), "duplicate");
+  assert.equal(storage.getFolderNameError("WORK", folders, "work"), null);
+  assert.equal(storage.getFolderNameError("x".repeat(41), folders), "too_long");
+  assert.equal(storage.getFolderNameError("Research", folders), null);
+});
+
+test("folder create, rename, moves, removal, and refresh persistence work", async () => {
+  await storage.replaceDatabase({
+    version: 1,
+    conversations: [
+      folderChat("c1", "f1"),
+      folderChat("c2", "f2"),
+      folderChat("c3", null),
+    ],
+    folders: [
+      { id: "f1", name: "Work", createdAt: 1 },
+      { id: "f2", name: "Personal", createdAt: 2 },
+    ],
+  });
+
+  await storage.saveFolder({ id: "f3", name: "Empty", createdAt: 3 });
+  const originalFolders = await storage.getFolders();
+  assert.deepEqual(originalFolders.map(folder => folder.id), ["f1", "f2", "f3"]);
+  await storage.saveFolder({ ...originalFolders[0], name: "Work renamed" });
+  assert.equal((await storage.getFolders())[0].name, "Work renamed");
+
+  const initial = await storage.getConversations();
+  const c1 = initial.find(conversation => conversation.id === "c1");
+  const c2 = initial.find(conversation => conversation.id === "c2");
+  await storage.saveConversation({ ...c1, folderId: "f2" }); // between folders
+  await storage.saveConversation({ ...c2, folderId: "f1" }); // into another folder
+  await storage.saveConversation({ ...c1, folderId: null }); // remove from folder
+
+  const reloaded = await storage.getConversations();
+  assert.equal(reloaded.find(conversation => conversation.id === "c1").folderId, null);
+  assert.equal(reloaded.find(conversation => conversation.id === "c2").folderId, "f1");
+  assert.deepEqual(
+    storage.filterConversationsByFolder(reloaded, await storage.getFolders(), { id: "f1" }).map(c => c.id),
+    ["c2"]
+  );
+  assert.deepEqual(
+    storage.filterConversationsByFolder(reloaded, await storage.getFolders(), { id: "f2" }),
+    []
+  );
+  assert.deepEqual(
+    new Set(storage.filterConversationsByFolder(reloaded, await storage.getFolders(), "unfiled").map(c => c.id)),
+    new Set(["c1", "c3"])
+  );
+  assert.equal(storage.filterConversationsByFolder(reloaded, await storage.getFolders(), "all").length, 3);
+});
+
+test("deleting a folder unfiles conversations without losing messages", async () => {
+  await storage.replaceDatabase({
+    version: 1,
+    conversations: [folderChat("keep-1", "f1", "first"), folderChat("keep-2", "f1", "second"), folderChat("keep-3", null, "third")],
+    folders: [{ id: "f1", name: "Temporary", createdAt: 1 }, { id: "empty", name: "Empty", createdAt: 2 }],
+  });
+  const before = await storage.getConversations();
+  const beforeMessages = new Map(before.map(conversation => [conversation.id, conversation.messages]));
+
+  await storage.deleteFolder("f1");
+  const after = await storage.getConversations();
+  assert.deepEqual(new Set(after.map(conversation => conversation.id)), new Set(["keep-1", "keep-2", "keep-3"]));
+  for (const conversation of after) {
+    assert.equal(conversation.folderId ?? null, null);
+    assert.deepEqual(conversation.messages, beforeMessages.get(conversation.id));
+  }
+  assert.deepEqual((await storage.getFolders()).map(folder => folder.id), ["empty"]);
+  assert.deepEqual(storage.filterConversationsByFolder(after, await storage.getFolders(), "unfiled").length, 3);
+});
+
+test("folder filtering treats missing references as unfiled and supports empty folders", () => {
+  const folders = [{ id: "known", name: "Known", createdAt: 1 }, { id: "empty", name: "Empty", createdAt: 2 }];
+  const conversations = [folderChat("known-chat", "known"), folderChat("orphan-chat", "deleted-folder")];
+  const normalized = storage.normalizeFolderReferences(conversations, folders);
+  assert.equal(normalized[1].folderId, null);
+  assert.deepEqual(storage.filterConversationsByFolder(normalized, folders, "unfiled").map(c => c.id), ["orphan-chat"]);
+  assert.deepEqual(storage.filterConversationsByFolder(normalized, folders, { id: "empty" }), []);
+  assert.deepEqual(storage.filterConversationsByFolder(normalized, folders, { id: "deleted-folder" }), []);
+});
+
+test("import preserves conversations with dangling folder references as unfiled", async () => {
+  await storage.replaceDatabase({
+    version: 1,
+    conversations: [folderChat("orphan-import", "missing-folder", "keep me")],
+    folders: [],
+  });
+  const [conversation] = await storage.getConversations();
+  assert.equal(conversation.id, "orphan-import");
+  assert.equal(conversation.folderId, null);
+  assert.equal(conversation.messages.at(-1).content, "Answer to keep me");
+});
