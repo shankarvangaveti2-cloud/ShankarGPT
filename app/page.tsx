@@ -5,14 +5,13 @@ import type { KeyboardEvent as ReactKeyboardEvent } from "react";
 import type { Components } from "react-markdown";
 import {
   AlertTriangle, Archive, ArchiveRestore, ArrowDown, ArrowUp, BookOpen,
-  Check, ChevronDown, ChevronLeft, Compass, Copy, Download, FileText,
+  Check, ChevronDown, Compass, Copy, Download, FileText,
   Folder as FolderIcon, FolderInput, FolderOpen, FolderPlus, Hammer,
-  ListChecks, Menu, MessageSquarePlus, Monitor, Moon, MoreHorizontal,
+  ListChecks, Menu, MessageSquare, Moon, MoreHorizontal, PanelLeft,
   Pencil, Pin, PinOff, Play, Plus, RotateCw, Search, Settings2, Shield,
-  SlidersHorizontal, Sparkles, Square, Sun, Trash2, Upload, X, Zap
+  SlidersHorizontal, Sparkles, Square, Sun, Trash2, Upload, X, Zap, Monitor
 } from "lucide-react";
-import PlasmaCore from "@/components/PlasmaCore";
-import type { PlasmaCoreState } from "@/components/PlasmaCore";
+import ShankarLogo from "@/components/ShankarLogo";
 import InlineEditForm from "@/components/InlineEditForm";
 import CodeBlock from "@/components/CodeBlock";
 import ReactMarkdown from "react-markdown";
@@ -262,170 +261,206 @@ const MessageArticle = memo(function MessageArticle({
     Boolean(m.content) &&
     !stopped;
 
-  return (
-    <article
-      className={`message ${m.role} ${m.needsRegeneration ? "needs-regeneration" : ""} ${isError ? "is-error" : ""} ${stopped ? "is-stopped" : ""}`}
-      aria-label={m.role === "user" ? "Your message" : "ShankarGPT response"}
-      key={m.id}
-    >
-      <div className="message-avatar" aria-hidden="true">
-        {m.role === "user" ? "Y" : "S"}
-      </div>
+  if (m.role === "user") {
+    return (
+      <article
+        className={`message user ${m.needsRegeneration ? "needs-regeneration" : ""}`}
+        aria-label="Your message"
+        key={m.id}
+      >
+        <div className={editing && !readOnly ? "message-user-edit" : "message-user-wrap"}>
+          {editing && !readOnly ? (
+            <InlineEditForm
+              initialValue={m.content}
+              multiline
+              label="Edit message"
+              saveLabel="Save edit"
+              cancelLabel="Cancel edit"
+              onSave={content => onEditUser(m.id, content)}
+              onClose={() => setEditing(false)}
+            />
+          ) : (
+            <>
+              <div className="message-user-bubble">
+                <div className="markdown">
+                  <ReactMarkdown
+                    remarkPlugins={REMARK_PLUGINS}
+                    components={MARKDOWN_COMPONENTS}
+                  >
+                    {m.content || ""}
+                  </ReactMarkdown>
+                </div>
+              </div>
 
-      <div className="message-body">
-        <div className="message-meta">
-          <span>{m.role === "user" ? "YOU" : "ShankarGPT"}</span>
-
-          {timeLabel && (
-            <time
-              className="message-time"
-              dateTime={new Date(m.createdAt).toISOString()}
-              suppressHydrationWarning
-            >
-              {timeLabel}
-            </time>
-          )}
-
-          {m.status === "streaming" && (
-            <span className="streaming-label" role="status" aria-live="polite">
-              <i aria-hidden="true" /> {m.content ? "RESPONDING" : "THINKING"}
-            </span>
-          )}
-
-          {isError && (
-            <span className="error-badge">
-              <AlertTriangle size={11} aria-hidden="true" /> Error
-            </span>
-          )}
-
-          {stopped && (
-            <span className="stopped-badge">Stopped</span>
+              {!readOnly && (
+                <div className="message-actions">
+                  {timeLabel && (
+                    <time
+                      className="message-time"
+                      dateTime={new Date(m.createdAt).toISOString()}
+                      suppressHydrationWarning
+                    >
+                      {timeLabel}
+                    </time>
+                  )}
+                  <button
+                    type="button"
+                    title="Copy message"
+                    onClick={() => onCopy(m.id, m.content)}
+                  >
+                    {isCopied ? <Check size={13} /> : <Copy size={13} />}
+                    {isCopied ? "Copied" : "Copy"}
+                  </button>
+                  <button
+                    type="button"
+                    title="Edit message"
+                    onClick={() => setEditing(true)}
+                  >
+                    <Pencil size={13} /> Edit
+                  </button>
+                </div>
+              )}
+            </>
           )}
         </div>
+      </article>
+    );
+  }
 
-        {m.role === "assistant" && m.needsRegeneration && (
-          <div className="regeneration-notice" role="status">
-            <RotateCw size={13} aria-hidden="true" />
-            <span>Needs regeneration — based on an earlier message.</span>
-            {!readOnly && (
-              <button
-                type="button"
-                className="regeneration-cta"
-                onClick={() => onRegenerate(m.id)}
+  return (
+    <article
+      className={`message assistant ${m.needsRegeneration ? "needs-regeneration" : ""} ${isError ? "is-error" : ""} ${stopped ? "is-stopped" : ""}`}
+      aria-label="ShankarGPT response"
+      key={m.id}
+    >
+      <div className="message-assistant-row">
+        <div className="message-assistant-mark" aria-hidden="true">
+          <ShankarLogo size={17} variant="mark" />
+        </div>
+
+        <div className="message-body">
+          <div className="message-meta">
+            <span>ShankarGPT</span>
+
+            {timeLabel && (
+              <time
+                className="message-time"
+                dateTime={new Date(m.createdAt).toISOString()}
+                suppressHydrationWarning
               >
-                Regenerate now
-              </button>
+                {timeLabel}
+              </time>
             )}
+
+            {m.status === "streaming" && (
+              <span className="streaming-label" role="status" aria-live="polite">
+                <i aria-hidden="true" /> {m.content ? "Responding" : "Thinking"}
+              </span>
+            )}
+
+            {isError && (
+              <span className="error-badge">
+                <AlertTriangle size={11} aria-hidden="true" /> Error
+              </span>
+            )}
+
+            {stopped && <span className="stopped-badge">Stopped</span>}
           </div>
-        )}
 
-        {m.role === "user" && editing && !readOnly ? (
-          <InlineEditForm
-            initialValue={m.content}
-            multiline
-            label="Edit message"
-            saveLabel="Save edit"
-            cancelLabel="Cancel edit"
-            onSave={content => onEditUser(m.id, content)}
-            onClose={() => setEditing(false)}
-          />
-        ) : (
-          <>
-            <div className={`markdown ${isError ? "markdown-error" : ""}`}>
-              {isError ? (
-                <div className="message-error-box" role="alert">
-                  <AlertTriangle size={15} aria-hidden="true" />
-                  <div className="message-error-content">
-                    <ReactMarkdown
-                      remarkPlugins={REMARK_PLUGINS}
-                      components={MARKDOWN_COMPONENTS}
-                    >
-                      {m.content || ""}
-                    </ReactMarkdown>
-                  </div>
-                </div>
-              ) : (
-                <ReactMarkdown
-                  remarkPlugins={REMARK_PLUGINS}
-                  components={MARKDOWN_COMPONENTS}
+          {m.needsRegeneration && (
+            <div className="regeneration-notice" role="status">
+              <RotateCw size={13} aria-hidden="true" />
+              <span>Needs regeneration — based on an earlier message.</span>
+              {!readOnly && (
+                <button
+                  type="button"
+                  className="regeneration-cta"
+                  onClick={() => onRegenerate(m.id)}
                 >
-                  {m.content || ""}
-                </ReactMarkdown>
-              )}
-
-              {m.status === "streaming" && !m.content && (
-                <div className="thinking-state" role="status" aria-live="polite">
-                  <span className="typing-indicator" aria-hidden="true">
-                    <i />
-                    <i />
-                    <i />
-                  </span>
-                  <span className="waiting-note">
-                    Waiting for the first content…
-                  </span>
-                </div>
+                  Regenerate now
+                </button>
               )}
             </div>
+          )}
 
-            {!readOnly && m.role === "user" && (
-              <div className="message-actions">
-                <button
-                  type="button"
-                  title="Copy message"
-                  onClick={() => onCopy(m.id, m.content)}
-                >
-                  {isCopied ? <Check size={13} /> : <Copy size={13} />}
-                  {isCopied ? "Copied" : "Copy"}
-                </button>
-                <button
-                  type="button"
-                  title="Edit message"
-                  onClick={() => setEditing(true)}
-                >
-                  <Pencil size={13} /> Edit
-                </button>
+          <div className={`markdown ${isError ? "markdown-error" : ""}`}>
+            {isError ? (
+              <div className="message-error-box" role="alert">
+                <AlertTriangle size={15} aria-hidden="true" />
+                <div className="message-error-content">
+                  <ReactMarkdown
+                    remarkPlugins={REMARK_PLUGINS}
+                    components={MARKDOWN_COMPONENTS}
+                  >
+                    {m.content || ""}
+                  </ReactMarkdown>
+                </div>
               </div>
+            ) : (
+              <ReactMarkdown
+                remarkPlugins={REMARK_PLUGINS}
+                components={MARKDOWN_COMPONENTS}
+              >
+                {m.content || ""}
+              </ReactMarkdown>
             )}
 
-            {m.role === "assistant" && m.content && (
-              <div className="message-actions">
-                <button
-                  type="button"
-                  aria-label={isCopied ? "Response copied" : "Copy response"}
-                  onClick={() => onCopy(m.id, m.content)}
-                >
-                  {isCopied
-                    ? <Check size={13} />
-                    : <Copy size={13} />}
-                  {isCopied ? "Copied" : "Copy"}
-                </button>
-
-                {!readOnly && m.status !== "streaming" && (
-                  <button
-                    type="button"
-                    className={isError ? "action-retry" : undefined}
-                    title={m.needsRegeneration ? "Regenerate this response and later turns" : isError ? "Retry this response" : "Regenerate response"}
-                    onClick={() => onRegenerate(m.id)}
-                  >
-                    <RotateCw size={13} />
-                    {isError ? "Retry" : "Regenerate"}
-                  </button>
-                )}
-
-                {canContinue && (
-                  <button
-                    type="button"
-                    title="Continue generating from where this response ended"
-                    onClick={onContinue}
-                  >
-                    <Play size={12} />
-                    Continue
-                  </button>
-                )}
+            {m.status === "streaming" && !m.content && (
+              <div className="thinking-state" role="status" aria-live="polite">
+                <span className="typing-indicator" aria-hidden="true">
+                  <i />
+                  <i />
+                  <i />
+                </span>
+                <span className="waiting-note">
+                  Waiting for the first content…
+                </span>
               </div>
             )}
-          </>
-        )}
+          </div>
+
+          {m.content && (
+            <div className="message-actions">
+              <button
+                type="button"
+                aria-label={isCopied ? "Response copied" : "Copy response"}
+                onClick={() => onCopy(m.id, m.content)}
+              >
+                {isCopied ? <Check size={13} /> : <Copy size={13} />}
+                {isCopied ? "Copied" : "Copy"}
+              </button>
+
+              {!readOnly && m.status !== "streaming" && (
+                <button
+                  type="button"
+                  className={isError ? "action-retry" : undefined}
+                  title={
+                    m.needsRegeneration
+                      ? "Regenerate this response and later turns"
+                      : isError
+                        ? "Retry this response"
+                        : "Regenerate response"
+                  }
+                  onClick={() => onRegenerate(m.id)}
+                >
+                  <RotateCw size={13} />
+                  {isError ? "Retry" : "Regenerate"}
+                </button>
+              )}
+
+              {canContinue && (
+                <button
+                  type="button"
+                  title="Continue generating from where this response ended"
+                  onClick={onContinue}
+                >
+                  <Play size={12} />
+                  Continue
+                </button>
+              )}
+            </div>
+          )}
+        </div>
       </div>
     </article>
   );
@@ -442,8 +477,8 @@ export default function Home() {
   const [sidebarOpen, setSidebarOpen] = useState(true);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [settingsTab, setSettingsTab] = useState<SettingsTab>("appearance");
-  const [themePref, setThemePref] = useState<ThemePreference>("dark");
-  const [theme, setTheme] = useState<ResolvedTheme>("dark");
+  const [themePref, setThemePref] = useState<ThemePreference>("light");
+  const [theme, setTheme] = useState<ResolvedTheme>("light");
   const [sendOnEnter, setSendOnEnter] = useState(true);
   const [model, setModel] = useState<ChatMode>("auto");
   // In-flight generation is tracked per conversation, not globally: a
@@ -457,8 +492,6 @@ export default function Home() {
   const busy = activeId !== null && streamingIds.has(activeId);
   const [notice, setNotice] = useState("");
   const [serviceBannerDismissed, setServiceBannerDismissed] = useState(false);
-  // Composer focus drives the Plasma Core "listening" state.
-  const [inputFocused, setInputFocused] = useState(false);
   const [apiConfigured, setApiConfigured] = useState<boolean | null>(null);
   const [copied, setCopied] = useState<string | null>(null);
   const [activeFolder, setActiveFolder] = useState<FolderView>("all");
@@ -553,23 +586,9 @@ export default function Home() {
     ? conversations.find(c => c.id === moveDialogId) ?? null
     : null;
 
-  // Plasma Core state, derived only from real events (never faked):
-  // error notice/last failed response -> error; in-flight request with
-  // no visible content yet -> thinking; content streaming -> generating;
-  // composer focused -> listening; otherwise idle.
   const lastAssistant = active
     ? [...active.messages].reverse().find(m => m.role === "assistant")
     : undefined;
-  const coreState: PlasmaCoreState =
-    notice || lastAssistant?.status === "error"
-      ? "error"
-      : busy
-        ? lastAssistant?.content
-          ? "generating"
-          : "thinking"
-        : inputFocused
-          ? "listening"
-          : "idle";
 
   const greeting = useMemo(() => {
     const h = new Date().getHours();
@@ -2821,6 +2840,145 @@ export default function Home() {
   const overCharLimit = inputLength > MAX_MESSAGE_CHARS;
   const showCharCounter = inputLength >= CHAR_WARN_THRESHOLD;
 
+  const composerNode = (
+    <>
+      {notice && (
+        <div className="notice" role="alert">
+          <span>{notice}</span>
+          <button
+            type="button"
+            aria-label="Dismiss notice"
+            onClick={() => setNotice("")}
+          >
+            <X size={14} />
+          </button>
+        </div>
+      )}
+
+      <div className={`composer ${overCharLimit ? "is-over-limit" : ""}`}>
+        <textarea
+          id="message-composer"
+          ref={textareaRef}
+          value={input}
+          onChange={e => {
+            setInput(e.target.value);
+            e.target.style.height = "auto";
+            e.target.style.height =
+              Math.min(e.target.scrollHeight, 200) + "px";
+          }}
+          onKeyDown={e => {
+            // Never send mid-IME-composition (Enter there confirms
+            // a candidate, it must not submit the message).
+            if (e.nativeEvent.isComposing) return;
+            if (sendOnEnter) {
+              if (e.key === "Enter" && !e.shiftKey) {
+                e.preventDefault();
+                if (!overCharLimit) void send();
+              }
+            } else if (
+              e.key === "Enter" &&
+              (e.metaKey || e.ctrlKey)
+            ) {
+              e.preventDefault();
+              if (!overCharLimit) void send();
+            }
+          }}
+          placeholder={
+            activeArchived
+              ? "Restore this conversation to continue"
+              : "How can I help you today?"
+          }
+          aria-label={
+            activeArchived
+              ? "Archived conversation is read-only"
+              : "Message ShankarGPT"
+          }
+          aria-invalid={overCharLimit}
+          disabled={activeArchived}
+          rows={1}
+        />
+
+        <div className="composer-bottom">
+          <div className="composer-left">
+            <div className="mode-select-pill">
+              <span className="mode-select-dot" aria-hidden="true" />
+              <select
+                value={model}
+                onChange={e => {
+                  const nextModel = e.target.value;
+                  if (!isChatMode(nextModel)) return;
+                  selectMode(nextModel);
+                }}
+                aria-label="Choose ShankarGPT response mode"
+              >
+                {MODEL_OPTIONS.map(option => (
+                  <option key={option.value} value={option.value}>
+                    {option.shortLabel}
+                  </option>
+                ))}
+              </select>
+              <ChevronDown size={13} aria-hidden="true" />
+            </div>
+          </div>
+
+          <div className="composer-controls">
+            {showCharCounter && (
+              <span
+                className={`char-counter ${overCharLimit ? "over" : ""}`}
+                aria-live="polite"
+              >
+                {inputLength.toLocaleString()} / {MAX_MESSAGE_CHARS.toLocaleString()}
+              </span>
+            )}
+
+            <div className="composer-hint">
+              {activeArchived ? (
+                "Read-only"
+              ) : sendOnEnter ? (
+                <>
+                  <span>↵</span> send · <span>⇧↵</span> line
+                </>
+              ) : (
+                <>
+                  <span>⌘/Ctrl ↵</span> send
+                </>
+              )}
+            </div>
+
+            {busy ? (
+              <button
+                type="button"
+                className="send-button stop-button"
+                onClick={stop}
+                aria-label="Stop generation"
+                title="Stop generation"
+              >
+                <Square size={14} fill="currentColor" />
+              </button>
+            ) : (
+              <button
+                type="button"
+                className="send-button"
+                disabled={activeArchived || !input.trim() || overCharLimit}
+                onClick={() => void send()}
+                aria-label="Send message"
+                title="Send message"
+              >
+                <ArrowUp size={18} />
+              </button>
+            )}
+          </div>
+        </div>
+      </div>
+
+      <p className="disclaimer">
+        ShankarGPT can make mistakes — verify important information.
+        Messages are processed by a third-party AI service to generate
+        responses.
+      </p>
+    </>
+  );
+
   return (
     <div className="app-shell">
       <a href="#message-composer" className="skip-link">
@@ -2845,14 +3003,13 @@ export default function Home() {
         }`}
       >
         <div className="brand-row">
-          <div className="brand-mark" aria-hidden="true">
-            <span>S</span>
+          <div className="brand-mark-wrap" aria-hidden="true">
+            <ShankarLogo size={28} />
           </div>
 
           {sidebarOpen && (
             <div className="brand-copy">
               <strong>Shankar<span>GPT</span></strong>
-              <small>THINK BEYOND ANSWERS</small>
             </div>
           )}
 
@@ -2860,6 +3017,7 @@ export default function Home() {
             type="button"
             className="icon-button sidebar-toggle"
             aria-label={sidebarOpen ? "Collapse sidebar" : "Expand sidebar"}
+            title={sidebarOpen ? "Collapse sidebar" : "Expand sidebar"}
             onClick={() => {
               if (window.matchMedia("(max-width: 760px)").matches) {
                 // On small screens the top-bar button owns the drawer. Keep
@@ -2870,11 +3028,17 @@ export default function Home() {
               }
             }}
           >
-            <ChevronLeft size={17} />
+            <PanelLeft size={17} />
           </button>
         </div>
 
-        <button type="button" className="new-chat" onClick={newChat}>
+        <button
+          type="button"
+          className="new-chat"
+          aria-label="New conversation"
+          title="New conversation"
+          onClick={newChat}
+        >
           <Plus size={17} />
           {sidebarOpen && <span>New conversation</span>}
           <kbd>⌘ K</kbd>
@@ -3084,7 +3248,7 @@ export default function Home() {
               }
               onClick={() => selectFolder("all")}
             >
-              <MessageSquarePlus size={16} />
+              <MessageSquare size={16} />
               <span>All conversations</span>
               <span className="nav-count">{folderCounts.all}</span>
             </button>
@@ -3268,7 +3432,7 @@ export default function Home() {
                           ) : c.pinned ? (
                             <Pin size={13} className="conv-pin-icon" aria-label="Pinned" />
                           ) : (
-                            <MessageSquarePlus size={14} aria-hidden="true" />
+                            <MessageSquare size={14} aria-hidden="true" />
                           )}
                           <span className="conv-copy">
                             <span className="conv-title">
@@ -3554,6 +3718,8 @@ export default function Home() {
           <button
             type="button"
             className="nav-item"
+            aria-label="Settings"
+            title="Settings"
             onClick={() => {
               setSettingsOpen(true);
               setMobileMenu(false);
@@ -3576,7 +3742,7 @@ export default function Home() {
 
       <main className="main-panel">
 
-        <header className="topbar">
+        <header className={`topbar ${active ? "has-active" : ""}`}>
           <div className="top-left">
             <button
               type="button"
@@ -3591,9 +3757,6 @@ export default function Home() {
             >
               <Menu size={19} />
             </button>
-
-            <span className="crumb">Workspace</span>
-            <span className="crumb-slash" aria-hidden="true">/</span>
 
             {active && headerRenaming && !activeArchived ? (
               <div className="header-rename-wrap">
@@ -3610,47 +3773,20 @@ export default function Home() {
                   onClose={() => setHeaderRenaming(false)}
                 />
               </div>
-            ) : (
+            ) : active ? (
               <span
-                className={`crumb-current ${active && !activeArchived ? "editable-title" : ""}`}
-                title={active ? active.title : "New conversation"}
+                className={`crumb-current ${!activeArchived ? "editable-title" : ""}`}
+                title={active.title}
                 onClick={() => {
-                  if (active && !activeArchived) setHeaderRenaming(true);
+                  if (!activeArchived) setHeaderRenaming(true);
                 }}
               >
-                {active ? active.title : "New conversation"}
+                {active.title}
               </span>
-            )}
-
-            {active && (
-              <span className="topbar-core" aria-hidden="true">
-                <PlasmaCore state={coreState} variant="mini" theme={theme} />
-              </span>
-            )}
+            ) : null}
           </div>
 
           <div className="top-right">
-            <div className="model-pill">
-              <span className="model-dot" aria-hidden="true" />
-
-              <select
-                value={model}
-                onChange={e => {
-                  const nextModel = e.target.value;
-                  if (!isChatMode(nextModel)) return;
-                  selectMode(nextModel);
-                }}
-                aria-label="Choose ShankarGPT response mode"
-              >
-                {MODEL_OPTIONS.map(option => (
-                  <option key={option.value} value={option.value}>
-                    {option.label}
-                  </option>
-                ))}
-              </select>
-
-              <ChevronDown size={13} aria-hidden="true" />
-            </div>
 
             {active && (
               <div className="header-menu-wrap" data-header-menu>
@@ -3840,140 +3976,93 @@ export default function Home() {
             }}
           >
             {!active ? (
-              <div className="welcome-wrap welcome-v2">
-                <div className="welcome-brand hero-in">
-                  <span className="welcome-brand-mark" aria-hidden="true">
-                    S
-                  </span>
-                  <span className="welcome-brand-name">ShankarGPT</span>
+              <div className="welcome-layout">
+                <div className="welcome-greeting-row">
+                  <ShankarLogo size={36} className="welcome-logo" />
                 </div>
 
-                <div
-                  className="welcome-orbit hero-in"
-                  style={{ animationDelay: "80ms" }}
-                  aria-hidden="true"
-                >
-                  <PlasmaCore state={coreState} variant="hero" theme={theme} />
+                <div className="welcome-eyebrow" suppressHydrationWarning>
+                  {greeting} · Think beyond answers
                 </div>
 
-                <div
-                  className="welcome-heading hero-in"
-                  style={{ animationDelay: "150ms" }}
-                >
-                  <h1>
-                    What can I help
-                    <br />
-                    you with <em>today?</em>
-                  </h1>
-                  <p className="welcome-sub">
-                    Think beyond answers. Learn something difficult, build
-                    something useful, and turn a half-formed thought into your
-                    next big idea.
-                  </p>
-                </div>
+                <h1 className="welcome-title">
+                  What can I help you explore today?
+                </h1>
 
-                <div
-                  className="welcome-modes hero-in"
-                  style={{ animationDelay: "200ms" }}
-                  role="group"
-                  aria-label="Quick response mode selector"
-                >
-                  {MODEL_OPTIONS.map(option => (
-                    <button
-                      key={option.value}
-                      type="button"
-                      className={`welcome-mode-pill ${model === option.value ? "active" : ""}`}
-                      aria-pressed={model === option.value}
-                      title={option.description}
-                      onClick={() => selectMode(option.value)}
-                    >
-                      {option.shortLabel}
-                    </button>
-                  ))}
-                </div>
+                <p className="welcome-sub">
+                  A calm, thoughtful space to learn complex ideas, build real
+                  projects, and think things through.
+                </p>
+
+                <div className="welcome-composer-slot">{composerNode}</div>
 
                 <section
-                  className="starter-section hero-in"
-                  style={{ animationDelay: "250ms" }}
+                  className="starter-grid"
                   aria-label="Suggested ways to get started"
                 >
-                  <div className="starter-section-head">
-                    <span>GETTING STARTED</span>
-                    <span suppressHydrationWarning>{greeting}</span>
-                  </div>
-
-                  <div className="starter-grid">
-                    {[
-                      {
-                        label: "01 / LEARN",
-                        title: "Learn something new",
-                        description: "Break down a complex topic with examples and a quick quiz.",
-                        prompt:
-                          "Teach me a difficult concept in simple language, using examples and a short quiz to test my understanding.",
-                        Icon: BookOpen,
-                      },
-                      {
-                        label: "02 / BUILD",
-                        title: "Build a project",
-                        description: "Go from idea to practical plan and step-by-step build.",
-                        prompt:
-                          "Help me build a practical project from scratch. Start with an achievable plan, required tools, and step-by-step instructions.",
-                        Icon: Hammer,
-                      },
-                      {
-                        label: "03 / SOLVE",
-                        title: "Solve a problem",
-                        description: "Decompose tough problems and compare approaches clearly.",
-                        prompt:
-                          "Help me solve a challenging problem. Break it into smaller parts, compare possible approaches, and explain the solution.",
-                        Icon: Compass,
-                      },
-                      {
-                        label: "04 / CREATE",
-                        title: "Create something",
-                        description: "Brainstorm distinctive ideas, writing, and concepts.",
-                        prompt:
-                          "Help me create something original. Suggest three distinctive ideas and help me develop the strongest one.",
-                        Icon: Sparkles,
-                      },
-                    ].map(({ label, title, description, prompt, Icon }) => (
-                      <button
-                        type="button"
-                        className="starter-card"
-                        key={label}
-                        aria-label={`Start: ${title}`}
-                        onClick={() => send(prompt)}
-                      >
-                        <span className="starter-card-icon" aria-hidden="true">
-                          <Icon size={18} strokeWidth={1.7} />
-                        </span>
-
-                        <span className="starter-card-copy">
-                          <small>{label}</small>
-                          <strong>{title}</strong>
-                          <span>{description}</span>
-                        </span>
-
-                        <span className="starter-card-arrow" aria-hidden="true">
-                          <ArrowUp size={15} />
-                        </span>
-                      </button>
-                    ))}
-                  </div>
+                  {[
+                    {
+                      label: "LEARN",
+                      title: "Learn something new",
+                      description:
+                        "Understand complex topics with clear explanations.",
+                      prompt:
+                        "Teach me a difficult concept in simple language, using examples and a short quiz to test my understanding.",
+                      Icon: BookOpen,
+                    },
+                    {
+                      label: "BUILD",
+                      title: "Build a project",
+                      description:
+                        "Turn your ideas into working projects.",
+                      prompt:
+                        "Help me build a practical project from scratch. Start with an achievable plan, required tools, and step-by-step instructions.",
+                      Icon: Hammer,
+                    },
+                    {
+                      label: "THINK",
+                      title: "Solve a problem",
+                      description:
+                        "Explore problems and develop better solutions.",
+                      prompt:
+                        "Help me solve a challenging problem. Break it into smaller parts, compare possible approaches, and explain the solution.",
+                      Icon: Compass,
+                    },
+                    {
+                      label: "CREATE",
+                      title: "Create something",
+                      description:
+                        "Write, design, and generate new ideas.",
+                      prompt:
+                        "Help me create something original. Suggest three distinctive ideas and help me develop the strongest one.",
+                      Icon: Sparkles,
+                    },
+                  ].map(({ label, title, description, prompt, Icon }) => (
+                    <button
+                      type="button"
+                      className="starter-card"
+                      key={label}
+                      aria-label={`Start: ${title}`}
+                      onClick={() => void send(prompt)}
+                    >
+                      <span className="starter-card-icon" aria-hidden="true">
+                        <Icon size={17} strokeWidth={1.75} />
+                      </span>
+                      <span className="starter-card-copy">
+                        <small>{label}</small>
+                        <strong>{title}</strong>
+                        <span>{description}</span>
+                      </span>
+                    </button>
+                  ))}
                 </section>
 
-                <div
-                  className="welcome-trust hero-in"
-                  style={{ animationDelay: "320ms" }}
-                >
+                <div className="welcome-footer">
                   <span>
                     <Zap size={13} aria-hidden="true" /> Intelligent AI assistance
                   </span>
-                  <i aria-hidden="true" />
-                  <span>
-                    <span className="trust-device-dot" aria-hidden="true" />
-                    Conversation history saved on this device
-                  </span>
+                  <span className="welcome-footer-dot" aria-hidden="true" />
+                  <span>Conversation history saved on this device</span>
                 </div>
               </div>
             ) : (
@@ -4011,128 +4100,7 @@ export default function Home() {
           )}
         </div>
 
-        <div className="composer-zone">
-          {notice && (
-            <div className="notice" role="alert">
-              <span>{notice}</span>
-              <button
-                type="button"
-                aria-label="Dismiss notice"
-                onClick={() => setNotice("")}
-              >
-                <X size={14} />
-              </button>
-            </div>
-          )}
-
-          <div className={`composer ${overCharLimit ? "is-over-limit" : ""}`}>
-            <textarea
-              id="message-composer"
-              ref={textareaRef}
-              value={input}
-              onFocus={() => setInputFocused(true)}
-              onBlur={() => setInputFocused(false)}
-              onChange={e => {
-                setInput(e.target.value);
-                e.target.style.height = "auto";
-                e.target.style.height =
-                  Math.min(e.target.scrollHeight, 180) + "px";
-              }}
-              onKeyDown={e => {
-                // Never send mid-IME-composition (Enter there confirms
-                // a candidate, it must not submit the message).
-                if (e.nativeEvent.isComposing) return;
-                if (sendOnEnter) {
-                  if (e.key === "Enter" && !e.shiftKey) {
-                    e.preventDefault();
-                    if (!overCharLimit) void send();
-                  }
-                } else if (
-                  e.key === "Enter" &&
-                  (e.metaKey || e.ctrlKey)
-                ) {
-                  e.preventDefault();
-                  if (!overCharLimit) void send();
-                }
-              }}
-              placeholder={
-                activeArchived
-                  ? "Restore this conversation to continue"
-                  : "Ask ShankarGPT anything…"
-              }
-              aria-label={
-                activeArchived
-                  ? "Archived conversation is read-only"
-                  : "Message ShankarGPT"
-              }
-              aria-invalid={overCharLimit}
-              disabled={activeArchived}
-              rows={1}
-            />
-
-            <div className="composer-bottom">
-              <div className="composer-hint">
-                {activeArchived ? (
-                  "Archived conversations are read-only"
-                ) : sendOnEnter ? (
-                  <>
-                    <span>↵</span> send
-                    <span>⇧ ↵</span> new line
-                  </>
-                ) : (
-                  <>
-                    <span>⌘/Ctrl ↵</span> send
-                    <span>↵</span> new line
-                  </>
-                )}
-              </div>
-
-              <div className="composer-controls">
-                {showCharCounter && (
-                  <span
-                    className={`char-counter ${overCharLimit ? "over" : ""}`}
-                    aria-live="polite"
-                  >
-                    {inputLength.toLocaleString()} / {MAX_MESSAGE_CHARS.toLocaleString()}
-                  </span>
-                )}
-
-                <span className="composer-model">
-                  {MODEL_OPTIONS.find(option => option.value === model)?.label}
-                </span>
-
-                {busy ? (
-                  <button
-                    type="button"
-                    className="send-button stop-button"
-                    onClick={stop}
-                    aria-label="Stop generation"
-                    title="Stop generation"
-                  >
-                    <Square size={14} fill="currentColor" />
-                  </button>
-                ) : (
-                  <button
-                    type="button"
-                    className="send-button"
-                    disabled={activeArchived || !input.trim() || overCharLimit}
-                    onClick={() => void send()}
-                    aria-label="Send message"
-                    title="Send message"
-                  >
-                    <ArrowUp size={18} />
-                  </button>
-                )}
-              </div>
-            </div>
-          </div>
-
-          <p className="disclaimer">
-            ShankarGPT can make mistakes — verify important information.
-            Messages are processed by a third-party AI service to generate
-            responses.
-          </p>
-        </div>
+        {active && <div className="composer-zone">{composerNode}</div>}
       </main>
 
       {settingsOpen && (
@@ -4189,6 +4157,19 @@ export default function Home() {
                 </button>
               ))}
             </div>
+
+            {notice && (
+              <div className="notice settings-notice" role="alert">
+                <span>{notice}</span>
+                <button
+                  type="button"
+                  aria-label="Dismiss notice"
+                  onClick={() => setNotice("")}
+                >
+                  <X size={14} />
+                </button>
+              </div>
+            )}
 
             {settingsTab === "appearance" && (
               <div className="settings-section settings-tab-panel" role="tabpanel">

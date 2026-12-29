@@ -1,14 +1,13 @@
 import Link from "next/link";
 import { ArrowLeft } from "lucide-react";
+import ShankarLogo from "@/components/ShankarLogo";
 
 export default function NotFound() {
   return (
     <main className="status-page">
       <section className="status-card">
         <div className="welcome-brand">
-          <span className="welcome-brand-mark" aria-hidden="true">
-            S
-          </span>
+          <ShankarLogo size={30} />
           <span className="welcome-brand-name">ShankarGPT</span>
         </div>
         <p className="status-code">404</p>
