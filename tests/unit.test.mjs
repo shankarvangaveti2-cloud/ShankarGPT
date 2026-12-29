@@ -915,3 +915,55 @@ test("import preserves conversations with dangling folder references as unfiled"
   assert.equal(conversation.folderId, null);
   assert.equal(conversation.messages.at(-1).content, "Answer to keep me");
 });
+
+test("archived conversations stay out of active lists and folder counts", () => {
+  const folders = [{ id: "f1", name: "Work", createdAt: 1 }];
+  const active = folderChat("active-legacy", "f1");
+  const archived = { ...folderChat("archived-chat", "f1"), archived: true };
+  const conversations = [active, archived];
+
+  // Older records without an archived property remain active.
+  assert.deepEqual(
+    storage.filterConversationsByFolder(conversations, folders, "all").map(c => c.id),
+    ["active-legacy"]
+  );
+  assert.deepEqual(
+    storage.filterConversationsByFolder(conversations, folders, { id: "f1" }).map(c => c.id),
+    ["active-legacy"]
+  );
+  assert.deepEqual(
+    storage.filterConversationsByFolder(conversations, folders, "unfiled"),
+    []
+  );
+  assert.equal(conversations.filter(conversation => conversation.archived).length, 1);
+});
+
+test("archive and restore persist without changing messages, metadata, or folder", async () => {
+  const folders = [{ id: "f1", name: "Work", createdAt: 1 }];
+  const original = {
+    ...folderChat("archive-roundtrip", "f1", "preserve me"),
+    pinned: true,
+    archived: true,
+    updatedAt: 42,
+  };
+  await storage.replaceDatabase({ version: 1, conversations: [original], folders });
+
+  const [archived] = await storage.getConversations();
+  assert.equal(archived.archived, true);
+  assert.equal(archived.folderId, "f1");
+  await storage.saveConversation({ ...archived, archived: false });
+
+  const [restored] = await storage.getConversations();
+  assert.equal(restored.archived, false);
+  assert.equal(restored.folderId, "f1");
+  assert.equal(restored.createdAt, original.createdAt);
+  assert.equal(restored.updatedAt, original.updatedAt);
+  assert.equal(restored.pinned, true);
+  assert.deepEqual(restored.messages, archived.messages);
+
+  await storage.saveConversation({ ...restored, archived: true });
+  const [rearchived] = await storage.getConversations();
+  assert.equal(rearchived.archived, true);
+  assert.equal(rearchived.folderId, "f1");
+  assert.deepEqual(rearchived.messages, restored.messages);
+});

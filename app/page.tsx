@@ -3,7 +3,7 @@
 import { memo, useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import type { KeyboardEvent as ReactKeyboardEvent, ReactNode } from "react";
 import {
-  ArrowUp, BookOpen, Check, ChevronDown, ChevronLeft, Compass, Copy,
+  Archive, ArchiveRestore, ArrowUp, BookOpen, Check, ChevronDown, ChevronLeft, Compass, Copy,
   Folder as FolderIcon, FolderInput, FolderOpen, FolderPlus, Hammer, Menu,
   MessageSquarePlus, Moon, MoreHorizontal, Pencil, Pin, PinOff, Plus,
   RotateCw, Search, Settings2, Sparkles, Square, Sun, Trash2, X, Zap
@@ -49,6 +49,15 @@ const now = () => Date.now();
 const compareConversations = (a: Conversation, b: Conversation) =>
   Number(b.pinned ?? false) - Number(a.pinned ?? false) ||
   b.updatedAt - a.updatedAt;
+
+const formatConversationDate = (timestamp?: number) => {
+  if (!Number.isFinite(timestamp)) return "Date unavailable";
+  return new Date(timestamp as number).toLocaleDateString(undefined, {
+    month: "short",
+    day: "numeric",
+    year: "numeric"
+  });
+};
 
 // --- Conversation history budgeting -----------------------------------
 // Sending the entire history on every turn makes time-to-first-token
@@ -176,12 +185,14 @@ const MessageArticle = memo(function MessageArticle({
   onCopy,
   onEditUser,
   onRegenerate,
+  readOnly,
 }: {
   m: Message;
   isCopied: boolean;
   onCopy: (id: string, content: string) => void;
   onEditUser: (id: string, content: string) => void;
   onRegenerate: (id: string) => void;
+  readOnly: boolean;
 }) {
   return (
         <article
@@ -227,7 +238,7 @@ const MessageArticle = memo(function MessageArticle({
               )}
             </div>
 
-            {m.role === "user" && (
+            {!readOnly && m.role === "user" && (
               <div className="message-actions">
                 <button onClick={() => onEditUser(m.id, m.content)}>
                   <Pencil size={13} /> Edit
@@ -244,7 +255,7 @@ const MessageArticle = memo(function MessageArticle({
                   {isCopied ? "Copied" : "Copy"}
                 </button>
 
-                {m.status !== "streaming" && (
+                {!readOnly && m.status !== "streaming" && (
                   <button onClick={() => onRegenerate(m.id)}>
                     <RotateCw size={13} />
                     {m.status === "error" ? "Retry" : "Regenerate"}
@@ -282,6 +293,8 @@ export default function Home() {
   const [apiConfigured, setApiConfigured] = useState<boolean | null>(null);
   const [copied, setCopied] = useState<string | null>(null);
   const [activeFolder, setActiveFolder] = useState<FolderView>("all");
+  const [showArchived, setShowArchived] = useState(false);
+  const [archivedQuery, setArchivedQuery] = useState("");
   const [folderDialog, setFolderDialog] = useState<FolderDialogState>(null);
   const [folderDraft, setFolderDraft] = useState("");
   const [folderError, setFolderError] = useState("");
@@ -297,6 +310,8 @@ export default function Home() {
   const [renameDraft, setRenameDraft] = useState("");
   const [confirmDelete, setConfirmDelete] =
     useState<Conversation | "all" | null>(null);
+  const [confirmArchivedDelete, setConfirmArchivedDelete] =
+    useState<Conversation | null>(null);
   const [toast, setToast] = useState("");
 
   // One AbortController per in-flight conversation (keyed by conversation
@@ -333,6 +348,7 @@ export default function Home() {
   const persistQueueRef = useRef(new Map<string, Promise<unknown>>());
   const menuTriggerRefs = useRef(new Map<string, HTMLButtonElement>());
   const confirmDeleteRef = useRef<Conversation | "all" | null>(null);
+  const confirmArchivedDeleteRef = useRef<Conversation | null>(null);
   const confirmFolderDeleteRef = useRef<Folder | null>(null);
   const folderDialogRef = useRef<FolderDialogState>(null);
   const moveDialogRef = useRef<string | null>(null);
@@ -343,6 +359,7 @@ export default function Home() {
   const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const active = conversations.find(c => c.id === activeId) || null;
+  const activeArchived = Boolean(active?.archived);
   const movingConversation = moveDialogId
     ? conversations.find(c => c.id === moveDialogId) ?? null
     : null;
@@ -372,6 +389,14 @@ export default function Home() {
     if (h < 17) return "Good afternoon";
     return "Good evening";
   }, []);
+
+  const archivedConversations = useMemo(
+    () =>
+      conversations
+        .filter(conversation => conversation.archived)
+        .sort((a, b) => b.updatedAt - a.updatedAt),
+    [conversations]
+  );
 
   const folderCounts = useMemo(() => {
     const folderIds = new Set(folders.map(folder => folder.id));
@@ -416,6 +441,18 @@ export default function Home() {
     );
   }, [folderConversations, query]);
 
+  const archivedVisible = useMemo(() => {
+    const q = archivedQuery.trim().toLowerCase();
+    if (!q) return archivedConversations;
+    return archivedConversations.filter(
+      conversation =>
+        conversation.title.toLowerCase().includes(q) ||
+        conversation.messages.some(message =>
+          message.content.toLowerCase().includes(q)
+        )
+    );
+  }, [archivedConversations, archivedQuery]);
+
   // Load conversations and folders.
   const refresh = useCallback(async () => {
     const [cs, fs] = await Promise.all([
@@ -459,6 +496,10 @@ export default function Home() {
   useEffect(() => {
     confirmDeleteRef.current = confirmDelete;
   }, [confirmDelete]);
+
+  useEffect(() => {
+    confirmArchivedDeleteRef.current = confirmArchivedDelete;
+  }, [confirmArchivedDelete]);
 
   useEffect(() => {
     confirmFolderDeleteRef.current = confirmFolderDelete;
@@ -563,6 +604,7 @@ export default function Home() {
         setActiveId(null);
         setInput("");
         setNotice("");
+        setShowArchived(false);
         setMobileMenu(false);
         textareaRef.current?.focus();
         return;
@@ -573,6 +615,16 @@ export default function Home() {
         // (returning focus to its trigger), then other surfaces.
         if (confirmDeleteRef.current) {
           setConfirmDelete(null);
+          return;
+        }
+        if (confirmArchivedDeleteRef.current) {
+          const target = confirmArchivedDeleteRef.current;
+          setConfirmArchivedDelete(null);
+          if (target) {
+            requestAnimationFrame(() =>
+              menuTriggerRefs.current.get(target.id)?.focus()
+            );
+          }
           return;
         }
         if (confirmFolderDeleteRef.current) {
@@ -625,13 +677,20 @@ export default function Home() {
     const run = previous
       .catch(() => undefined)
       .then(async () => {
-        // A stream can finish while a folder move or folder deletion is
-        // in progress. Its folder relationship must come from the latest
-        // rendered state, not from an older snapshot captured at send.
+        // A stream can finish while a folder move, archive, restore, or
+        // folder deletion is in progress. Relationship metadata must come
+        // from the latest rendered state, not an older send snapshot.
         const latest = conversationsRef.current.find(c => c.id === next.id);
+        const archiveChanged =
+          latest && Boolean(latest.archived) !== Boolean(next.archived);
         const toSave =
-          latest && latest.folderId !== next.folderId
-            ? { ...next, folderId: latest.folderId }
+          latest &&
+          (latest.folderId !== next.folderId || archiveChanged)
+            ? {
+                ...next,
+                folderId: latest.folderId,
+                archived: latest.archived
+              }
             : next;
         let saved = true;
 
@@ -652,8 +711,14 @@ export default function Home() {
           setConversations(prev => {
             const current = prev.find(c => c.id === next.id);
             const view =
-              current && current.folderId !== toSave.folderId
-                ? { ...toSave, folderId: current.folderId }
+              current &&
+              (current.folderId !== toSave.folderId ||
+                Boolean(current.archived) !== Boolean(toSave.archived))
+                ? {
+                    ...toSave,
+                    folderId: current.folderId,
+                    archived: current.archived
+                  }
                 : toSave;
             return [view, ...prev.filter(c => c.id !== next.id)].sort(
               compareConversations
@@ -722,6 +787,7 @@ export default function Home() {
     setActiveId(null);
     setInput("");
     setNotice("");
+    setShowArchived(false);
     setMobileMenu(false);
     textareaRef.current?.focus();
   };
@@ -802,25 +868,43 @@ export default function Home() {
 
   const selectFolder = (view: FolderView) => {
     setActiveFolder(view);
+    setShowArchived(false);
     setOpenMenuId(null);
+    if (active?.archived) setActiveId(null);
+  };
+
+  const toggleArchived = () => {
+    setShowArchived(value => !value);
+    setOpenMenuId(null);
+    setActiveId(null);
+    setNotice("");
   };
 
   // Keep the synchronous snapshot used by streaming saves in step with
-  // the immediate visual update. This is what prevents a late stream
-  // snapshot from restoring an old folder relationship.
-  const setConversationFolderInView = (
+  // immediate visual updates. This prevents late stream snapshots from
+  // restoring old folder or archive relationships.
+  const updateConversationInView = (
     id: string,
-    folderId: string | null
+    updates: Partial<Conversation>
   ) => {
     conversationsRef.current = conversationsRef.current.map(conversation =>
-      conversation.id === id ? { ...conversation, folderId } : conversation
+      conversation.id === id
+        ? { ...conversation, ...updates }
+        : conversation
     );
     setConversations(previous =>
       previous.map(conversation =>
-        conversation.id === id ? { ...conversation, folderId } : conversation
+        conversation.id === id
+          ? { ...conversation, ...updates }
+          : conversation
       )
     );
   };
+
+  const setConversationFolderInView = (
+    id: string,
+    folderId: string | null
+  ) => updateConversationInView(id, { folderId });
 
   const moveConversation = async (
     conversation: Conversation,
@@ -1339,6 +1423,10 @@ export default function Home() {
     const content = text.trim();
 
     if (!content) return;
+    if (active?.archived) {
+      setNotice("Restore this archived conversation before sending a message.");
+      return;
+    }
 
     // Block only re-sending in the same conversation while it is still
     // generating. A new conversation (activeId === null) or a different
@@ -1397,6 +1485,10 @@ export default function Home() {
       if (!conversationId || streamingRef.current.has(conversationId)) return;
       const conv = conversationsRef.current.find(c => c.id === conversationId);
       if (!conv) return;
+      if (conv.archived) {
+        setNotice("Restore this archived conversation before regenerating.");
+        return;
+      }
       const idx = conv.messages.findIndex(m => m.id === assistantId);
       if (idx < 1 || conv.messages[idx].role !== "assistant") return;
       if (conv.messages[idx - 1].role !== "user") return;
@@ -1433,6 +1525,10 @@ export default function Home() {
       if (!conversationId || streamingRef.current.has(conversationId)) return;
       const conv = conversationsRef.current.find(c => c.id === conversationId);
       if (!conv) return;
+      if (conv.archived) {
+        setNotice("Restore this archived conversation before editing.");
+        return;
+      }
       const idx = conv.messages.findIndex(m => m.id === userId);
       if (idx < 0 || conv.messages[idx].role !== "user") return;
 
@@ -1488,9 +1584,11 @@ export default function Home() {
       return false;
     }
 
+    conversationsRef.current = conversationsRef.current.filter(c => c.id !== id);
     setConversations(p => p.filter(c => c.id !== id));
 
     if (activeId === id) {
+      activeIdRef.current = null;
       setActiveId(null);
     }
     return true;
@@ -1695,6 +1793,92 @@ export default function Home() {
     });
   };
 
+  const archiveConversation = async (
+    conversation: Conversation
+  ): Promise<boolean> => {
+    const latest = latestConversation(conversation);
+    if (latest.archived) return true;
+
+    const wasActive = activeId === latest.id;
+    updateConversationInView(latest.id, { archived: true });
+    if (wasActive) setActiveId(null);
+
+    const saved = await persist(
+      { ...latest, archived: true },
+      { updateView: false }
+    );
+    if (!saved) {
+      updateConversationInView(latest.id, { archived: latest.archived });
+      if (wasActive && activeIdRef.current === null) {
+        setActiveId(latest.id);
+      }
+      return false;
+    }
+
+    showToast("Conversation archived");
+    return true;
+  };
+
+  const restoreConversation = async (
+    conversation: Conversation
+  ): Promise<boolean> => {
+    const latest = latestConversation(conversation);
+    if (!latest.archived) return true;
+
+    // Keep a valid folder association. If the folder was deleted while the
+    // conversation was archived, restore safely as unfiled.
+    const folderId =
+      latest.folderId && folders.some(folder => folder.id === latest.folderId)
+        ? latest.folderId
+        : null;
+    updateConversationInView(latest.id, { archived: false, folderId });
+
+    const saved = await persist(
+      { ...latest, archived: false, folderId },
+      { updateView: false }
+    );
+    if (!saved) {
+      updateConversationInView(latest.id, {
+        archived: latest.archived,
+        folderId: latest.folderId
+      });
+      return false;
+    }
+
+    setShowArchived(false);
+    setActiveFolder(folderId ? { id: folderId } : "unfiled");
+    showToast("Conversation restored");
+    return true;
+  };
+
+  const openArchivedConversation = (conversation: Conversation) => {
+    setActiveId(conversation.id);
+    setShowArchived(true);
+    setInput("");
+    setNotice("");
+    setMobileMenu(false);
+  };
+
+  const cancelArchivedDelete = () => {
+    const target = confirmArchivedDeleteRef.current;
+    setConfirmArchivedDelete(null);
+    if (target) {
+      requestAnimationFrame(() =>
+        menuTriggerRefs.current.get(target.id)?.focus()
+      );
+    }
+  };
+
+  const confirmArchivedDeletion = async () => {
+    const target = confirmArchivedDelete ?? confirmArchivedDeleteRef.current;
+    if (!target) return;
+    if (await remove(target.id)) {
+      setConfirmArchivedDelete(null);
+      setOpenMenuId(null);
+      showToast("Archived conversation permanently deleted");
+    }
+  };
+
   // Stable callbacks so memoized message rows do not re-render when
   // unrelated state (input, streaming flushes) changes.
   const copy = useCallback(async (id: string, content: string) => {
@@ -1810,9 +1994,22 @@ export default function Home() {
             <Search size={15} />
             <input
               ref={searchRef}
-              value={query}
-              onChange={e => setQuery(e.target.value)}
-              placeholder="Search conversations"
+              value={showArchived ? archivedQuery : query}
+              onChange={e =>
+                showArchived
+                  ? setArchivedQuery(e.target.value)
+                  : setQuery(e.target.value)
+              }
+              placeholder={
+                showArchived
+                  ? "Search archived conversations"
+                  : "Search conversations"
+              }
+              aria-label={
+                showArchived
+                  ? "Search archived conversations"
+                  : "Search conversations"
+              }
             />
             <span>/</span>
           </div>
@@ -1824,8 +2021,12 @@ export default function Home() {
 
             <button
               type="button"
-              className={`nav-item folder-nav-item ${activeFolder === "all" ? "active" : ""}`}
-              aria-current={activeFolder === "all" ? "page" : undefined}
+              className={`nav-item folder-nav-item ${
+                !showArchived && activeFolder === "all" ? "active" : ""
+              }`}
+              aria-current={
+                !showArchived && activeFolder === "all" ? "page" : undefined
+              }
               onClick={() => selectFolder("all")}
             >
               <MessageSquarePlus size={16} />
@@ -1835,13 +2036,28 @@ export default function Home() {
 
             <button
               type="button"
-              className={`nav-item folder-nav-item ${activeFolder === "unfiled" ? "active" : ""}`}
-              aria-current={activeFolder === "unfiled" ? "page" : undefined}
+              className={`nav-item folder-nav-item ${
+                !showArchived && activeFolder === "unfiled" ? "active" : ""
+              }`}
+              aria-current={
+                !showArchived && activeFolder === "unfiled" ? "page" : undefined
+              }
               onClick={() => selectFolder("unfiled")}
             >
               <FolderOpen size={16} />
               <span>Unfiled</span>
               <span className="nav-count">{folderCounts.unfiled}</span>
+            </button>
+
+            <button
+              type="button"
+              className={`nav-item folder-nav-item ${showArchived ? "active" : ""}`}
+              aria-current={showArchived ? "page" : undefined}
+              onClick={toggleArchived}
+            >
+              <Archive size={16} />
+              <span>Archived</span>
+              <span className="nav-count">{archivedConversations.length}</span>
             </button>
 
             <div className="section-label folder-section-label">
@@ -1864,6 +2080,7 @@ export default function Home() {
             ) : (
               folders.map(folder => {
                 const selected =
+                  !showArchived &&
                   typeof activeFolder === "object" &&
                   activeFolder.id === folder.id;
                 return (
@@ -1909,8 +2126,12 @@ export default function Home() {
               })
             )}
 
-            <div className="section-label recent-label">RECENT</div>
+            <div className="section-label recent-label">
+              {showArchived ? "ARCHIVED" : "RECENT"}
+            </div>
 
+            {!showArchived && (
+            <div>
             {visible.length === 0 ? (
               <p className="empty-side" aria-live="polite">
                 {query
@@ -2056,6 +2277,18 @@ export default function Home() {
                           <button
                             type="button"
                             role="menuitem"
+                            className="conv-menu-item"
+                            data-menu-item
+                            onClick={() => {
+                              setOpenMenuId(null);
+                              void archiveConversation(latestConversation(c));
+                            }}
+                          >
+                            <Archive size={14} /> Archive
+                          </button>
+                          <button
+                            type="button"
+                            role="menuitem"
                             className="conv-menu-item danger"
                             data-menu-item
                             onClick={() => {
@@ -2071,6 +2304,95 @@ export default function Home() {
                   )}
                 </div>
               ))
+            )}
+            </div>
+            )}
+
+            {showArchived && (
+              archivedVisible.length === 0 ? (
+                <p className="empty-side archived-empty" aria-live="polite">
+                  {archivedQuery.trim()
+                    ? "No matching archived conversations"
+                    : "No archived conversations. Archive a conversation to keep it here."}
+                </p>
+              ) : (
+                archivedVisible.map(c => (
+                  <div
+                    className={`conversation-link archived-conversation ${
+                      activeId === c.id ? "selected" : ""
+                    }`}
+                    key={c.id}
+                    data-conv-menu={c.id}
+                  >
+                    <button
+                      className="conversation-open archived-open"
+                      onClick={() => openArchivedConversation(c)}
+                    >
+                      <Archive size={15} />
+                      <span className="archived-copy">
+                        <span>{c.title}</span>
+                        <small suppressHydrationWarning>
+                          Updated {formatConversationDate(c.updatedAt ?? c.createdAt)}
+                        </small>
+                      </span>
+                    </button>
+
+                    <button
+                      className="more-button"
+                      ref={el => {
+                        if (el) menuTriggerRefs.current.set(c.id, el);
+                        else menuTriggerRefs.current.delete(c.id);
+                      }}
+                      aria-haspopup="menu"
+                      aria-expanded={openMenuId === c.id}
+                      aria-label={`Archived conversation actions for ${c.title}`}
+                      title="Archived conversation actions"
+                      onClick={() =>
+                        setOpenMenuId(previous =>
+                          previous === c.id ? null : c.id
+                        )
+                      }
+                    >
+                      <MoreHorizontal size={16} />
+                    </button>
+
+                    {openMenuId === c.id && (
+                      <div
+                        className="conv-menu"
+                        role="menu"
+                        aria-label={`Archived actions for ${c.title}`}
+                        onKeyDown={menuKeyDown}
+                      >
+                        <button
+                          type="button"
+                          role="menuitem"
+                          className="conv-menu-item"
+                          data-menu-item
+                          autoFocus
+                          onClick={() => {
+                            setOpenMenuId(null);
+                            void restoreConversation(latestConversation(c));
+                          }}
+                        >
+                          <ArchiveRestore size={14} /> Restore
+                        </button>
+                        <button
+                          type="button"
+                          role="menuitem"
+                          className="conv-menu-item danger"
+                          data-menu-item
+                          onClick={() => {
+                            setOpenMenuId(null);
+                            setConfirmArchivedDelete(c);
+                          }}
+                        >
+                          <Trash2 size={14} /> Delete permanently
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                ))
+              )
             )}
           </div>
         )}
@@ -2161,6 +2483,19 @@ export default function Home() {
             </button>
           </div>
         </header>
+
+        {activeArchived && active && (
+          <div className="archived-banner" role="status">
+            <Archive size={15} />
+            <span>Archived conversation — restore it to continue.</span>
+            <button
+              type="button"
+              onClick={() => void restoreConversation(active)}
+            >
+              <ArchiveRestore size={14} /> Restore
+            </button>
+          </div>
+        )}
 
         <div
           ref={chatScrollRef}
@@ -2310,6 +2645,7 @@ export default function Home() {
                   onCopy={copy}
                   onEditUser={editAndResend}
                   onRegenerate={regenerate}
+                  readOnly={activeArchived}
                 />
               ))}
 
@@ -2349,14 +2685,30 @@ export default function Home() {
                   send();
                 }
               }}
-              placeholder="Ask ShankarGPT anything…"
+              placeholder={
+                activeArchived
+                  ? "Restore this conversation to continue"
+                  : "Ask ShankarGPT anything…"
+              }
+              aria-label={
+                activeArchived
+                  ? "Archived conversation is read-only"
+                  : "Message ShankarGPT"
+              }
+              disabled={activeArchived}
               rows={1}
             />
 
             <div className="composer-bottom">
               <div className="composer-hint">
-                <span>↵</span> to send
-                <span>⇧ ↵</span> for new line
+                {activeArchived ? (
+                  "Archived conversations are read-only"
+                ) : (
+                  <>
+                    <span>↵</span> to send
+                    <span>⇧ ↵</span> for new line
+                  </>
+                )}
               </div>
 
               <div className="composer-controls">
@@ -2375,7 +2727,7 @@ export default function Home() {
                 ) : (
                   <button
                     className="send-button"
-                    disabled={!input.trim()}
+                    disabled={activeArchived || !input.trim()}
                     onClick={() => send()}
                     aria-label="Send message"
                   >
@@ -2824,6 +3176,53 @@ export default function Home() {
                 onClick={() => void confirmFolderDeletion()}
               >
                 <Trash2 size={14} /> Delete folder
+              </button>
+            </div>
+          </section>
+        </div>
+      )}
+
+      {confirmArchivedDelete && (
+        <div
+          className="modal-backdrop confirm-backdrop"
+          onMouseDown={e => {
+            if (e.target === e.currentTarget) cancelArchivedDelete();
+          }}
+        >
+          <section
+            className="confirm-modal"
+            role="alertdialog"
+            aria-modal="true"
+            aria-labelledby="confirm-archived-delete-title"
+            aria-describedby="confirm-archived-delete-desc"
+            onKeyDown={trapConfirmFocus}
+          >
+            <div className="confirm-icon" aria-hidden="true">
+              <Trash2 size={19} />
+            </div>
+            <h2 id="confirm-archived-delete-title">
+              Permanently delete archived conversation?
+            </h2>
+            <p id="confirm-archived-delete-desc">
+              “{confirmArchivedDelete.title}” and all of its messages will be
+              permanently deleted. This is different from archiving and cannot
+              be undone.
+            </p>
+            <div className="confirm-actions">
+              <button
+                type="button"
+                className="setting-action confirm-cancel"
+                autoFocus
+                onClick={cancelArchivedDelete}
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                className="confirm-delete"
+                onClick={() => void confirmArchivedDeletion()}
+              >
+                <Trash2 size={14} /> Delete permanently
               </button>
             </div>
           </section>
