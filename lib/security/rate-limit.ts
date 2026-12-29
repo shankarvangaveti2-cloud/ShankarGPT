@@ -47,9 +47,17 @@ export function createMemoryRateLimiter(options: {
 
       if (!bucket || now - bucket.windowStart >= options.windowMs) {
         if (!bucket && buckets.size >= MAX_TRACKED_KEYS) {
-          // Bound memory: evict the oldest window.
-          const oldest = buckets.keys().next().value;
-          if (oldest !== undefined) buckets.delete(oldest);
+          // Prefer removing expired windows first so churn from new keys
+          // cannot prematurely clear an active abuser's bucket.
+          for (const [candidateKey, candidate] of buckets) {
+            if (now - candidate.windowStart >= options.windowMs) {
+              buckets.delete(candidateKey);
+            }
+          }
+          if (buckets.size >= MAX_TRACKED_KEYS) {
+            const oldest = buckets.keys().next().value;
+            if (oldest !== undefined) buckets.delete(oldest);
+          }
         }
         bucket = { count: 0, windowStart: now };
         buckets.set(key, bucket);

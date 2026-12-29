@@ -38,8 +38,10 @@ export default function RootLayout({ children }: Readonly<{ children: React.Reac
         <script
           dangerouslySetInnerHTML={{
             __html:
-              "try{if(localStorage.getItem('koppugpt-theme')==='light')" +
-              "document.documentElement.dataset.theme='light'}catch(e){}",
+              "try{var t=localStorage.getItem('koppugpt-theme');" +
+              "var resolved=t==='light'||t==='dark'?t:" +
+              "(t==='system'&&window.matchMedia('(prefers-color-scheme: light)').matches?'light':'dark');" +
+              "document.documentElement.dataset.theme=resolved}catch(e){}",
           }}
         />
       </head>

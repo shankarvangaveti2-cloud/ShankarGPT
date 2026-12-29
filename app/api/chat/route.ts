@@ -200,7 +200,7 @@ export async function POST(request: NextRequest) {
     );
   }
 
-  if (!process.env.NVIDIA_API_KEY) {
+  if (!process.env.NVIDIA_API_KEY?.trim()) {
     return Response.json(
       { error: "The AI service is temporarily unavailable." },
       { status: 503 }
@@ -671,7 +671,7 @@ export async function POST(request: NextRequest) {
           {
             method: "POST",
             headers: {
-              Authorization: `Bearer ${process.env.NVIDIA_API_KEY}`,
+              Authorization: `Bearer ${process.env.NVIDIA_API_KEY!.trim()}`,
               "Content-Type": "application/json",
               Accept: "text/event-stream",
             },
@@ -1029,6 +1029,7 @@ export async function POST(request: NextRequest) {
         // on a response nobody will read.
         clientCancelled = true;
         controller.abort();
+        reader.cancel().catch(() => undefined);
         clearTimers();
         logTiming("client_cancelled", streamTimingFields());
       },

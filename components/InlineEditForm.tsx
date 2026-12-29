@@ -86,9 +86,12 @@ export default function InlineEditForm({
         void save();
       }}
       onBlur={event => {
+        if (multiline) return;
         const nextTarget = event.relatedTarget as Node | null;
         if (nextTarget && event.currentTarget.contains(nextTarget)) return;
-        // Outside clicks and tabbing away use the same save behavior as Enter.
+        // Outside clicks and tabbing away use the same save behavior as Enter
+        // for single-line title edits. Multiline message edits require an
+        // explicit save so copying text elsewhere cannot mark replies stale.
         if (!savingRef.current && !finishedRef.current) void save();
       }}
       onKeyDown={event => {
@@ -122,9 +125,6 @@ export default function InlineEditForm({
           aria-invalid={Boolean(error)}
           aria-describedby={`${error ? errorId : ""} ${hintId}`.trim()}
           onChange={event => updateDraft(event.target.value)}
-          onFocus={event => {
-            if (!multiline) event.currentTarget.select();
-          }}
         />
       ) : (
         <input

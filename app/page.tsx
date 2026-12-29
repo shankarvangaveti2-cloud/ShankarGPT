@@ -1,16 +1,20 @@
 "use client";
 
 import { memo, useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
-import type { KeyboardEvent as ReactKeyboardEvent, ReactNode } from "react";
+import type { KeyboardEvent as ReactKeyboardEvent } from "react";
+import type { Components } from "react-markdown";
 import {
-  Archive, ArchiveRestore, ArrowUp, BookOpen, Check, ChevronDown, ChevronLeft, Compass, Copy,
-  Folder as FolderIcon, FolderInput, FolderOpen, FolderPlus, Hammer, ListChecks, Menu,
-  MessageSquarePlus, Moon, MoreHorizontal, Pencil, Pin, PinOff, Plus,
-  RotateCw, Search, Settings2, Sparkles, Square, Sun, Trash2, X, Zap
+  AlertTriangle, Archive, ArchiveRestore, ArrowDown, ArrowUp, BookOpen,
+  Check, ChevronDown, ChevronLeft, Compass, Copy, Download, FileText,
+  Folder as FolderIcon, FolderInput, FolderOpen, FolderPlus, Hammer,
+  ListChecks, Menu, MessageSquarePlus, Monitor, Moon, MoreHorizontal,
+  Pencil, Pin, PinOff, Play, Plus, RotateCw, Search, Settings2, Shield,
+  SlidersHorizontal, Sparkles, Square, Sun, Trash2, Upload, X, Zap
 } from "lucide-react";
 import PlasmaCore from "@/components/PlasmaCore";
 import type { PlasmaCoreState } from "@/components/PlasmaCore";
 import InlineEditForm from "@/components/InlineEditForm";
+import CodeBlock from "@/components/CodeBlock";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import type { Conversation, Message, Folder } from "@/types/chat";
@@ -19,7 +23,7 @@ import {
   getConversations, getFolderNameError, getFolders,
   normalizeFolderName, normalizeFolderReferences, saveConversation,
   saveFolder, replaceDatabase, clearDatabase, saveConversationsBatch,
-  deleteConversationsBatch
+  deleteConversationsBatch, validateImportData
 } from "@/lib/storage";
 import type { FolderView } from "@/lib/storage";
 import {
@@ -43,30 +47,66 @@ import type {
   BulkConversationAction,
   BulkConversationUpdate,
 } from "@/lib/bulkConversations";
+import { buildApiHistory } from "@/lib/history";
+import { MAX_MESSAGE_CHARS } from "@/lib/security/validation";
+import {
+  filterBySearchAndScope,
+  findMatchSnippet,
+  splitHighlightParts,
+} from "@/lib/search";
+import type { QuickFilter, SearchScope } from "@/lib/search";
+import {
+  computeStorageStats,
+  conversationToMarkdown,
+  formatBytes,
+  slugifyFilename,
+} from "@/lib/export";
 
 // "auto" is the default for new users: the server routes each request
 // to a category deterministically (lib/ai/models.ts (Auto routing section)). A saved manual
 // preference always wins over this default.
 const MODEL_OPTIONS = [
-  { value: "auto", label: "Shankar Auto", description: "ShankarGPT picks the best mode for each request" },
-  { value: "reasoning", label: "Shankar Reasoning", description: "Deep thinking and complex problem-solving" },
-  { value: "coding", label: "Shankar Coding", description: "Programming, debugging and algorithms" },
-  { value: "general", label: "Shankar General", description: "Everyday conversations, learning and writing" },
-  { value: "fast", label: "Shankar Fast", description: "Quick answers and low-latency tasks" },
+  { value: "auto", label: "Shankar Auto", shortLabel: "Auto", description: "ShankarGPT picks the best mode for each request" },
+  { value: "reasoning", label: "Shankar Reasoning", shortLabel: "Reasoning", description: "Deep thinking and complex problem-solving" },
+  { value: "coding", label: "Shankar Coding", shortLabel: "Coding", description: "Programming, debugging and algorithms" },
+  { value: "general", label: "Shankar General", shortLabel: "General", description: "Everyday conversations, learning and writing" },
+  { value: "fast", label: "Shankar Fast", shortLabel: "Fast", description: "Quick answers and low-latency tasks" },
 ] as const;
 
 type ChatMode = (typeof MODEL_OPTIONS)[number]["value"];
+type ThemePreference = "dark" | "light" | "system";
+type ResolvedTheme = "dark" | "light";
+type SettingsTab = "appearance" | "ai" | "data" | "privacy";
 type FolderDialogState =
   | { mode: "create" }
   | { mode: "rename"; folder: Folder }
   | null;
 type BulkDialogState = { mode: "move" | "delete" } | null;
+type PendingImport = {
+  fileName: string;
+  rawData: unknown;
+  conversations: number;
+  folders: number;
+  messages: number;
+};
 
 const isChatMode = (value: string | null): value is ChatMode =>
   MODEL_OPTIONS.some(option => option.value === value);
 
+const isThemePreference = (value: string | null): value is ThemePreference =>
+  value === "dark" || value === "light" || value === "system";
+
+const resolveSystemTheme = (): ResolvedTheme =>
+  typeof window !== "undefined" &&
+  window.matchMedia("(prefers-color-scheme: light)").matches
+    ? "light"
+    : "dark";
+
 const uid = () => crypto.randomUUID();
 const now = () => Date.now();
+
+const SEND_ON_ENTER_KEY = "shankargpt-send-on-enter";
+const CHAR_WARN_THRESHOLD = 24_000;
 
 // Single ordering rule (mirrors lib/storage.ts): pinned first, then
 // most recently updated.
@@ -88,61 +128,13 @@ const formatConversationDate = (timestamp?: number) => {
   });
 };
 
-// --- Conversation history budgeting -----------------------------------
-// Sending the entire history on every turn makes time-to-first-token
-// grow with conversation length (and long conversations would exceed
-// the API's message cap outright). Instead, send a token-budgeted
-// window: the most recent context that fits, plus the opening exchange
-// when there is room - recent context stays verbatim, early context is
-// preserved when it fits. The latest user message is always included.
-const HISTORY_TOKEN_BUDGET = 16_000;
-// Rough chars-per-token heuristic; deliberately conservative.
-const estimateMessageTokens = (m: Message) =>
-  Math.ceil(m.content.length / 4) + 4;
-
-function buildApiHistory(
-  messages: Message[]
-): { role: Message["role"]; content: string }[] {
-  const usable = messages.filter(m => m.content.trim().length > 0);
-
-  const recent: Message[] = [];
-  let used = 0;
-  for (let i = usable.length - 1; i >= 0; i--) {
-    const tokens = estimateMessageTokens(usable[i]);
-    if (recent.length > 0 && used + tokens > HISTORY_TOKEN_BUDGET) break;
-    recent.unshift(usable[i]);
-    used += tokens;
-  }
-
-  // Some endpoints (e.g. Nemotron Lightning) require strictly
-  // alternating roles after the system message. A budget window cut
-  // mid-turn can start with an assistant message - drop leading
-  // assistant turns (they contextually depend on their dropped user
-  // turn anyway). The latest user message is last, never affected.
-  while (recent.length > 1 && recent[0].role !== "user") {
-    recent.shift();
-  }
-
-  // Preserve the opening exchange (task/context-setting turns) when it
-  // still fits alongside the recent window.
-  const first = usable[0];
-  const second = usable[1];
-  if (first && !recent.includes(first)) {
-    const firstTokens = estimateMessageTokens(first);
-    if (used + firstTokens <= HISTORY_TOKEN_BUDGET) {
-      recent.unshift(first);
-      used += firstTokens;
-      if (second && !recent.includes(second)) {
-        const secondTokens = estimateMessageTokens(second);
-        if (used + secondTokens <= HISTORY_TOKEN_BUDGET) {
-          recent.splice(1, 0, second);
-        }
-      }
-    }
-  }
-
-  return recent.map(m => ({ role: m.role, content: m.content }));
-}
+const formatMessageTime = (timestamp?: number) => {
+  if (!Number.isFinite(timestamp)) return "";
+  return new Date(timestamp as number).toLocaleTimeString(undefined, {
+    hour: "numeric",
+    minute: "2-digit"
+  });
+};
 
 // Clipboard write with legacy fallback. Returns false only when the
 // browser blocked every path (the caller surfaces a notice).
@@ -168,41 +160,70 @@ async function copyTextToClipboard(text: string): Promise<boolean> {
   }
 }
 
-// Flatten a React node's text (used to copy a rendered code block).
-function extractNodeText(node: ReactNode): string {
-  if (node === null || node === undefined || typeof node === "boolean") return "";
-  if (typeof node === "string" || typeof node === "number") return String(node);
-  if (Array.isArray(node)) return node.map(extractNodeText).join("");
-  if (typeof node === "object" && "props" in node) {
-    const child = (node as { props?: { children?: ReactNode } }).props?.children;
-    return extractNodeText(child);
-  }
-  return "";
+function downloadFile(content: string, filename: string, mimeType: string) {
+  const blob = new Blob([content], { type: mimeType });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = filename;
+  a.click();
+  URL.revokeObjectURL(url);
 }
 
-// Fenced code block wrapper with a working Copy-code button.
-function CodeBlock({ children }: { children?: ReactNode }) {
-  const [copiedCode, setCopiedCode] = useState(false);
-  const copyCode = async () => {
-    const text = extractNodeText(children).replace(/\n$/, "");
-    if (await copyTextToClipboard(text)) {
-      setCopiedCode(true);
-      setTimeout(() => setCopiedCode(false), 1400);
-    }
-  };
+// Safely render highlighted search matches using plain JSX (no raw HTML).
+function HighlightText({ text, query }: { text: string; query: string }) {
+  if (!query.trim()) return <>{text}</>;
+  const parts = splitHighlightParts(text, query);
   return (
-    <div className="code-block">
-      <div className="code-block-bar">
-        <span>code</span>
-        <button type="button" className="code-copy" onClick={copyCode}>
-          {copiedCode ? <Check size={12} /> : <Copy size={12} />}
-          {copiedCode ? "Copied" : "Copy code"}
-        </button>
-      </div>
-      <pre>{children}</pre>
-    </div>
+    <>
+      {parts.map((part, index) =>
+        part.matched ? (
+          <mark key={index} className="search-mark">
+            {part.text}
+          </mark>
+        ) : (
+          <span key={index}>{part.text}</span>
+        )
+      )}
+    </>
   );
 }
+
+const REMARK_PLUGINS = [remarkGfm];
+
+// Module-scoped ReactMarkdown component map so streaming flushes do not
+// recreate component identities on every render.
+const MARKDOWN_COMPONENTS: Components = {
+  pre: ({ children }) => (
+    <CodeBlock onCopyText={copyTextToClipboard}>{children}</CodeBlock>
+  ),
+  a: ({ href, children, ...props }) => {
+    const isExternal =
+      typeof href === "string" && /^https?:\/\//i.test(href);
+    return (
+      <a
+        href={href}
+        {...(isExternal
+          ? { target: "_blank", rel: "noopener noreferrer" }
+          : {})}
+        {...props}
+      >
+        {children}
+      </a>
+    );
+  },
+  table: ({ children, ...props }) => (
+    <div className="table-wrap" tabIndex={0}>
+      <table {...props}>{children}</table>
+    </div>
+  ),
+};
+
+const isStoppedMessage = (m: Message) =>
+  m.role === "assistant" &&
+  m.status !== "streaming" &&
+  m.status !== "error" &&
+  m.content === "Generation stopped.";
 
 // One rendered message. Memoized: during streaming only the target
 // assistant message gets a new object identity per flush, so all
@@ -214,6 +235,8 @@ const MessageArticle = memo(function MessageArticle({
   onCopy,
   onEditUser,
   onRegenerate,
+  onContinue,
+  isLastAssistant,
   readOnly,
 }: {
   m: Message;
@@ -221,34 +244,78 @@ const MessageArticle = memo(function MessageArticle({
   onCopy: (id: string, content: string) => void;
   onEditUser: (id: string, content: string) => Promise<boolean>;
   onRegenerate: (id: string) => void;
+  onContinue: () => void;
+  isLastAssistant: boolean;
   readOnly: boolean;
 }) {
   const [editing, setEditing] = useState(false);
+  const timeLabel = formatMessageTime(m.createdAt);
+  const isError = m.role === "assistant" && m.status === "error";
+  const stopped = isStoppedMessage(m);
+  const canContinue =
+    !readOnly &&
+    isLastAssistant &&
+    m.role === "assistant" &&
+    m.status !== "streaming" &&
+    !isError &&
+    !m.needsRegeneration &&
+    Boolean(m.content) &&
+    !stopped;
 
   return (
     <article
-      className={`message ${m.role} ${m.needsRegeneration ? "needs-regeneration" : ""}`}
+      className={`message ${m.role} ${m.needsRegeneration ? "needs-regeneration" : ""} ${isError ? "is-error" : ""} ${stopped ? "is-stopped" : ""}`}
+      aria-label={m.role === "user" ? "Your message" : "ShankarGPT response"}
       key={m.id}
     >
-      <div className="message-avatar">
+      <div className="message-avatar" aria-hidden="true">
         {m.role === "user" ? "Y" : "S"}
       </div>
 
       <div className="message-body">
         <div className="message-meta">
-          {m.role === "user" ? "YOU" : "ShankarGPT"}
+          <span>{m.role === "user" ? "YOU" : "ShankarGPT"}</span>
+
+          {timeLabel && (
+            <time
+              className="message-time"
+              dateTime={new Date(m.createdAt).toISOString()}
+              suppressHydrationWarning
+            >
+              {timeLabel}
+            </time>
+          )}
 
           {m.status === "streaming" && (
-            <span className="streaming-label">
-              <i /> THINKING
+            <span className="streaming-label" role="status" aria-live="polite">
+              <i aria-hidden="true" /> {m.content ? "RESPONDING" : "THINKING"}
             </span>
+          )}
+
+          {isError && (
+            <span className="error-badge">
+              <AlertTriangle size={11} aria-hidden="true" /> Error
+            </span>
+          )}
+
+          {stopped && (
+            <span className="stopped-badge">Stopped</span>
           )}
         </div>
 
         {m.role === "assistant" && m.needsRegeneration && (
           <div className="regeneration-notice" role="status">
-            <RotateCw size={13} />
+            <RotateCw size={13} aria-hidden="true" />
             <span>Needs regeneration — based on an earlier message.</span>
+            {!readOnly && (
+              <button
+                type="button"
+                className="regeneration-cta"
+                onClick={() => onRegenerate(m.id)}
+              >
+                Regenerate now
+              </button>
+            )}
           </div>
         )}
 
@@ -264,19 +331,31 @@ const MessageArticle = memo(function MessageArticle({
           />
         ) : (
           <>
-            <div className="markdown">
-              <ReactMarkdown
-                remarkPlugins={[remarkGfm]}
-                components={{
-                  pre: ({ children }) => <CodeBlock>{children}</CodeBlock>,
-                }}
-              >
-                {m.content || ""}
-              </ReactMarkdown>
+            <div className={`markdown ${isError ? "markdown-error" : ""}`}>
+              {isError ? (
+                <div className="message-error-box" role="alert">
+                  <AlertTriangle size={15} aria-hidden="true" />
+                  <div className="message-error-content">
+                    <ReactMarkdown
+                      remarkPlugins={REMARK_PLUGINS}
+                      components={MARKDOWN_COMPONENTS}
+                    >
+                      {m.content || ""}
+                    </ReactMarkdown>
+                  </div>
+                </div>
+              ) : (
+                <ReactMarkdown
+                  remarkPlugins={REMARK_PLUGINS}
+                  components={MARKDOWN_COMPONENTS}
+                >
+                  {m.content || ""}
+                </ReactMarkdown>
+              )}
 
               {m.status === "streaming" && !m.content && (
-                <>
-                  <span className="typing-indicator">
+                <div className="thinking-state" role="status" aria-live="polite">
+                  <span className="typing-indicator" aria-hidden="true">
                     <i />
                     <i />
                     <i />
@@ -284,12 +363,20 @@ const MessageArticle = memo(function MessageArticle({
                   <span className="waiting-note">
                     Waiting for the first content…
                   </span>
-                </>
+                </div>
               )}
             </div>
 
             {!readOnly && m.role === "user" && (
               <div className="message-actions">
+                <button
+                  type="button"
+                  title="Copy message"
+                  onClick={() => onCopy(m.id, m.content)}
+                >
+                  {isCopied ? <Check size={13} /> : <Copy size={13} />}
+                  {isCopied ? "Copied" : "Copy"}
+                </button>
                 <button
                   type="button"
                   title="Edit message"
@@ -302,7 +389,11 @@ const MessageArticle = memo(function MessageArticle({
 
             {m.role === "assistant" && m.content && (
               <div className="message-actions">
-                <button onClick={() => onCopy(m.id, m.content)}>
+                <button
+                  type="button"
+                  aria-label={isCopied ? "Response copied" : "Copy response"}
+                  onClick={() => onCopy(m.id, m.content)}
+                >
                   {isCopied
                     ? <Check size={13} />
                     : <Copy size={13} />}
@@ -312,11 +403,23 @@ const MessageArticle = memo(function MessageArticle({
                 {!readOnly && m.status !== "streaming" && (
                   <button
                     type="button"
-                    title={m.needsRegeneration ? "Regenerate this response and later turns" : "Regenerate response"}
+                    className={isError ? "action-retry" : undefined}
+                    title={m.needsRegeneration ? "Regenerate this response and later turns" : isError ? "Retry this response" : "Regenerate response"}
                     onClick={() => onRegenerate(m.id)}
                   >
                     <RotateCw size={13} />
-                    {m.status === "error" ? "Retry" : "Regenerate"}
+                    {isError ? "Retry" : "Regenerate"}
+                  </button>
+                )}
+
+                {canContinue && (
+                  <button
+                    type="button"
+                    title="Continue generating from where this response ended"
+                    onClick={onContinue}
+                  >
+                    <Play size={12} />
+                    Continue
                   </button>
                 )}
               </div>
@@ -334,9 +437,14 @@ export default function Home() {
   const [activeId, setActiveId] = useState<string | null>(null);
   const [input, setInput] = useState("");
   const [query, setQuery] = useState("");
+  const [quickFilter, setQuickFilter] = useState<QuickFilter>("all");
+  const [searchScope, setSearchScope] = useState<SearchScope>("all");
   const [sidebarOpen, setSidebarOpen] = useState(true);
   const [settingsOpen, setSettingsOpen] = useState(false);
-  const [theme, setTheme] = useState<"dark" | "light">("dark");
+  const [settingsTab, setSettingsTab] = useState<SettingsTab>("appearance");
+  const [themePref, setThemePref] = useState<ThemePreference>("dark");
+  const [theme, setTheme] = useState<ResolvedTheme>("dark");
+  const [sendOnEnter, setSendOnEnter] = useState(true);
   const [model, setModel] = useState<ChatMode>("auto");
   // In-flight generation is tracked per conversation, not globally: a
   // stream running in one conversation must not block sending in another.
@@ -348,6 +456,7 @@ export default function Home() {
   // is still streaming in the background.
   const busy = activeId !== null && streamingIds.has(activeId);
   const [notice, setNotice] = useState("");
+  const [serviceBannerDismissed, setServiceBannerDismissed] = useState(false);
   // Composer focus drives the Plasma Core "listening" state.
   const [inputFocused, setInputFocused] = useState(false);
   const [apiConfigured, setApiConfigured] = useState<boolean | null>(null);
@@ -366,11 +475,16 @@ export default function Home() {
   const [mobileMenu, setMobileMenu] = useState(false);
   // Conversation actions menu / inline rename / delete confirmation.
   const [openMenuId, setOpenMenuId] = useState<string | null>(null);
+  const [headerMenuOpen, setHeaderMenuOpen] = useState(false);
+  const [headerRenaming, setHeaderRenaming] = useState(false);
   const [renamingId, setRenamingId] = useState<string | null>(null);
   const [confirmDelete, setConfirmDelete] =
     useState<Conversation | "all" | null>(null);
   const [confirmArchivedDelete, setConfirmArchivedDelete] =
     useState<Conversation | null>(null);
+  const [pendingImport, setPendingImport] = useState<PendingImport | null>(null);
+  const [importBusy, setImportBusy] = useState(false);
+  const [showScrollDown, setShowScrollDown] = useState(false);
   const [toast, setToast] = useState("");
   const [selectionMode, setSelectionMode] = useState(false);
   const [selectedIds, setSelectedIds] = useState<ReadonlySet<string>>(
@@ -427,6 +541,12 @@ export default function Home() {
   const bulkBusyRef = useRef(false);
   const bulkDialogRef = useRef<BulkDialogState>(null);
 
+  const pendingImportRef = useRef<PendingImport | null>(null);
+  const importBusyRef = useRef(false);
+  const headerMenuOpenRef = useRef(false);
+  const themeInitializedRef = useRef(false);
+  const importInputRef = useRef<HTMLInputElement>(null);
+
   const active = conversations.find(c => c.id === activeId) || null;
   const activeArchived = Boolean(active?.archived);
   const movingConversation = moveDialogId
@@ -459,6 +579,17 @@ export default function Home() {
     return "Good evening";
   }, []);
 
+  const folderNameMap = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const folder of folders) map.set(folder.id, folder.name);
+    return map;
+  }, [folders]);
+
+  const storageStats = useMemo(
+    () => (settingsOpen ? computeStorageStats(conversations, folders) : null),
+    [settingsOpen, conversations, folders]
+  );
+
   const archivedConversations = useMemo(
     () =>
       conversations
@@ -472,10 +603,12 @@ export default function Home() {
     const byId = new Map<string, number>();
     let all = 0;
     let unfiled = 0;
+    let pinned = 0;
 
     for (const conversation of conversations) {
       if (conversation.archived) continue;
       all += 1;
+      if (conversation.pinned) pinned += 1;
       if (conversation.folderId && folderIds.has(conversation.folderId)) {
         byId.set(
           conversation.folderId,
@@ -489,7 +622,7 @@ export default function Home() {
       }
     }
 
-    return { all, unfiled, byId };
+    return { all, unfiled, pinned, byId };
   }, [conversations, folders]);
 
   const folderConversations = useMemo(
@@ -497,30 +630,23 @@ export default function Home() {
     [conversations, folders, activeFolder]
   );
 
-  const visible = useMemo(() => {
-    const q = query.trim().toLowerCase();
-    // Fast path (also the common case during streaming): with no query,
-    // skip scanning message bodies entirely.
-    if (!q) return folderConversations;
+  const visible = useMemo(
+    () =>
+      filterBySearchAndScope(folderConversations, query, {
+        scope: searchScope,
+        quickFilter,
+      }),
+    [folderConversations, query, searchScope, quickFilter]
+  );
 
-    return folderConversations.filter(
-      c =>
-        c.title.toLowerCase().includes(q) ||
-        c.messages.some(m => m.content.toLowerCase().includes(q))
-    );
-  }, [folderConversations, query]);
-
-  const archivedVisible = useMemo(() => {
-    const q = archivedQuery.trim().toLowerCase();
-    if (!q) return archivedConversations;
-    return archivedConversations.filter(
-      conversation =>
-        conversation.title.toLowerCase().includes(q) ||
-        conversation.messages.some(message =>
-          message.content.toLowerCase().includes(q)
-        )
-    );
-  }, [archivedConversations, archivedQuery]);
+  const archivedVisible = useMemo(
+    () =>
+      filterBySearchAndScope(archivedConversations, archivedQuery, {
+        scope: searchScope,
+        quickFilter,
+      }),
+    [archivedConversations, archivedQuery, searchScope, quickFilter]
+  );
 
   const selectionVisible = showArchived ? archivedVisible : visible;
   const selectedVisible = useMemo(
@@ -574,10 +700,20 @@ export default function Home() {
     // Storage keys intentionally keep their pre-rebrand names
     // ("koppugpt-*") so existing users keep settings/conversations.
     const savedTheme = localStorage.getItem("koppugpt-theme");
-    if (savedTheme === "light") setTheme("light");
+    if (isThemePreference(savedTheme)) {
+      setThemePref(savedTheme);
+      setTheme(savedTheme === "system" ? resolveSystemTheme() : savedTheme);
+    }
+    themeInitializedRef.current = true;
 
     const savedModel = localStorage.getItem("koppugpt-model");
-    if (isChatMode(savedModel)) setModel(savedModel);
+    if (isChatMode(savedModel)) {
+      setModel(savedModel);
+      modelRef.current = savedModel;
+    }
+
+    const savedSendOnEnter = localStorage.getItem(SEND_ON_ENTER_KEY);
+    if (savedSendOnEnter === "false") setSendOnEnter(false);
   }, [refresh]);
 
   useEffect(() => {
@@ -609,6 +745,18 @@ export default function Home() {
   }, [openMenuId]);
 
   useEffect(() => {
+    headerMenuOpenRef.current = headerMenuOpen;
+  }, [headerMenuOpen]);
+
+  useEffect(() => {
+    pendingImportRef.current = pendingImport;
+  }, [pendingImport]);
+
+  useEffect(() => {
+    importBusyRef.current = importBusy;
+  }, [importBusy]);
+
+  useEffect(() => {
     selectedIdsRef.current = selectedIds;
   }, [selectedIds]);
 
@@ -619,6 +767,12 @@ export default function Home() {
   useEffect(() => {
     bulkDialogRef.current = bulkDialog;
   }, [bulkDialog]);
+
+  // Reset transient header menu/rename when switching conversations.
+  useEffect(() => {
+    setHeaderMenuOpen(false);
+    setHeaderRenaming(false);
+  }, [activeId]);
 
   // A folder can be deleted in another tab. Fall back to the complete
   // conversation list instead of leaving a permanent, empty filter.
@@ -649,6 +803,19 @@ export default function Home() {
     document.addEventListener("mousedown", onDown);
     return () => document.removeEventListener("mousedown", onDown);
   }, [openMenuId]);
+
+  // Close the header actions menu on any outside click.
+  useEffect(() => {
+    if (!headerMenuOpen) return;
+    const onDown = (e: MouseEvent) => {
+      const t = e.target as HTMLElement | null;
+      if (!t?.closest("[data-header-menu]")) {
+        setHeaderMenuOpen(false);
+      }
+    };
+    document.addEventListener("mousedown", onDown);
+    return () => document.removeEventListener("mousedown", onDown);
+  }, [headerMenuOpen]);
 
   const showToast = (message: string) => {
     setToast(message);
@@ -701,6 +868,20 @@ export default function Home() {
     setMobileMenu(false);
   };
 
+  const selectMode = (nextMode: ChatMode) => {
+    setModel(nextMode);
+    modelRef.current = nextMode;
+    localStorage.setItem("koppugpt-model", nextMode);
+  };
+
+  const scrollToBottom = (behavior: ScrollBehavior = "smooth") => {
+    const el = chatScrollRef.current;
+    if (!el) return;
+    stickToBottomRef.current = true;
+    setShowScrollDown(false);
+    el.scrollTo({ top: el.scrollHeight, behavior });
+  };
+
   useEffect(() => {
     activeIdRef.current = activeId;
   }, [activeId]);
@@ -710,13 +891,29 @@ export default function Home() {
   }, [model]);
 
   useEffect(() => {
-    document.documentElement.dataset.theme = theme;
-    localStorage.setItem("koppugpt-theme", theme);
-  }, [theme]);
+    const resolved =
+      themePref === "system" ? resolveSystemTheme() : themePref;
+    setTheme(resolved);
+    document.documentElement.dataset.theme = resolved;
+    if (themeInitializedRef.current) {
+      localStorage.setItem("koppugpt-theme", themePref);
+    }
+
+    if (themePref !== "system") return;
+    const mq = window.matchMedia("(prefers-color-scheme: light)");
+    const onChange = (e: MediaQueryListEvent) => {
+      const next: ResolvedTheme = e.matches ? "light" : "dark";
+      setTheme(next);
+      document.documentElement.dataset.theme = next;
+    };
+    mq.addEventListener("change", onChange);
+    return () => mq.removeEventListener("change", onChange);
+  }, [themePref]);
 
   // A new conversation view starts stuck to the bottom.
   useEffect(() => {
     stickToBottomRef.current = true;
+    setShowScrollDown(false);
   }, [activeId]);
 
   // Keep up with streaming output without fighting the user: scroll
@@ -726,7 +923,12 @@ export default function Home() {
   // generation settles.
   useEffect(() => {
     const el = chatScrollRef.current;
-    if (!el || !stickToBottomRef.current) return;
+    if (!el) return;
+    if (!active?.messages?.length) {
+      el.scrollTo({ top: 0, behavior: "auto" });
+      return;
+    }
+    if (!stickToBottomRef.current) return;
     el.scrollTo({
       top: el.scrollHeight,
       behavior: busy ? "auto" : "smooth"
@@ -735,8 +937,8 @@ export default function Home() {
 
   // Advertised shortcuts: Cmd/Ctrl+K = new conversation (shown on the
   // New conversation button), "/" = focus conversation search (shown in
-  // the search box). Both were previously decorative. Never hijack
-  // typing in inputs, and let Escape close transient surfaces.
+  // the search box). Never hijack typing in inputs, and let Escape close
+  // transient surfaces cleanly.
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       const target = e.target as HTMLElement | null;
@@ -760,6 +962,12 @@ export default function Home() {
       }
 
       if (e.key === "Escape") {
+        if (pendingImportRef.current) {
+          if (!importBusyRef.current) {
+            setPendingImport(null);
+          }
+          return;
+        }
         // Bulk dialogs use the same Escape and focus behavior as existing
         // in-app confirmations, but cannot be dismissed while writing.
         if (bulkDialogRef.current) {
@@ -801,6 +1009,10 @@ export default function Home() {
           setMoveDialogId(null);
           return;
         }
+        if (headerMenuOpenRef.current) {
+          setHeaderMenuOpen(false);
+          return;
+        }
         if (openMenuIdRef.current) {
           const id = openMenuIdRef.current;
           setOpenMenuId(null);
@@ -818,6 +1030,7 @@ export default function Home() {
 
       if (e.key === "/" && !typing) {
         e.preventDefault();
+        setSidebarOpen(true);
         searchRef.current?.focus();
       }
     };
@@ -1656,8 +1869,58 @@ export default function Home() {
           updatedAt: now()
         };
 
+    if (content.length > MAX_MESSAGE_CHARS) {
+      setNotice(
+        `This message is too long (${content.length.toLocaleString()} characters). Please keep messages under ${MAX_MESSAGE_CHARS.toLocaleString()} characters.`
+      );
+      return;
+    }
+
     await startGeneration(base, assistantMessage);
   };
+
+  // Continue generating from the latest assistant response without
+  // overwriting or discarding the existing reply.
+  const continueResponse = useCallback(async () => {
+    const conversationId = activeIdRef.current;
+    if (!conversationId || streamingRef.current.has(conversationId)) return;
+    const conv = conversationsRef.current.find(c => c.id === conversationId);
+    if (!conv) return;
+    if (conv.archived) {
+      setNotice("Restore this archived conversation before continuing.");
+      return;
+    }
+    if (firstRegenerationIndex(conv.messages) >= 0) {
+      setNotice(
+        "Later responses need regeneration. Select Regenerate on a marked response first."
+      );
+      return;
+    }
+    setNotice("");
+    const userMessage: Message = {
+      id: uid(),
+      role: "user",
+      content: "Continue directly from where you left off without repeating earlier text.",
+      createdAt: now(),
+    };
+    const assistantMessage: Message = {
+      id: uid(),
+      role: "assistant",
+      content: "",
+      createdAt: now(),
+      status: "streaming",
+    };
+    await startGeneration(
+      {
+        ...conv,
+        messages: [...conv.messages, userMessage, assistantMessage],
+        updatedAt: now(),
+      },
+      assistantMessage
+    );
+    // startGeneration only reads refs, setters, and modelRef.current.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   // Regenerate (or retry after an error): drop the old assistant
   // message and re-ask its user turn with the currently selected mode.
@@ -2150,56 +2413,123 @@ export default function Home() {
   }, []);
 
   const exportData = () => {
-    const blob = new Blob(
-      [
-        JSON.stringify(
-          {
-            version: 1,
-            exportedAt: new Date().toISOString(),
-            conversations,
-            folders
-          },
-          null,
-          2
-        )
-      ],
-      { type: "application/json" }
+    downloadFile(
+      JSON.stringify(
+        {
+          version: 1,
+          exportedAt: new Date().toISOString(),
+          conversations,
+          folders
+        },
+        null,
+        2
+      ),
+      "shankargpt-export.json",
+      "application/json"
     );
+    showToast("Backup exported");
+  };
 
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement("a");
+  const exportConversationJson = (conversation: Conversation) => {
+    const slug = slugifyFilename(conversation.title);
+    downloadFile(
+      JSON.stringify(
+        {
+          version: 1,
+          exportedAt: new Date().toISOString(),
+          conversations: [conversation],
+          folders: conversation.folderId
+            ? folders.filter(f => f.id === conversation.folderId)
+            : [],
+        },
+        null,
+        2
+      ),
+      `shankargpt-${slug}.json`,
+      "application/json"
+    );
+    showToast("Exported conversation as JSON");
+  };
 
-    a.href = url;
-    a.download = "shankargpt-export.json";
-    a.click();
+  const exportConversationMarkdown = (conversation: Conversation) => {
+    const slug = slugifyFilename(conversation.title);
+    downloadFile(
+      conversationToMarkdown(conversation),
+      `shankargpt-${slug}.md`,
+      "text/markdown;charset=utf-8"
+    );
+    showToast("Exported conversation as Markdown");
+  };
 
-    URL.revokeObjectURL(url);
+  const executeImport = async (rawData: unknown) => {
+    importBusyRef.current = true;
+    setImportBusy(true);
+    // Only invalidate active streams once the payload is validated and
+    // the user has confirmed replacing local data.
+    invalidateAllRequests();
+    try {
+      await replaceDatabase(rawData);
+      await refresh();
+      exitSelection();
+      activeIdRef.current = null;
+      setActiveId(null);
+      setActiveFolder("all");
+      setShowArchived(false);
+      setQuery("");
+      setArchivedQuery("");
+      setQuickFilter("all");
+      setSearchScope("all");
+      setPendingImport(null);
+      setSettingsOpen(false);
+      setNotice("Import completed. Previous local data was replaced.");
+      showToast("Backup imported");
+    } catch {
+      setNotice("That file is not a valid ShankarGPT version 1 export. Nothing was imported.");
+      setPendingImport(null);
+    } finally {
+      importBusyRef.current = false;
+      setImportBusy(false);
+    }
   };
 
   const importData = async (file?: File) => {
     if (!file) return;
+    // Allow re-selecting the same filename later.
+    if (importInputRef.current) importInputRef.current.value = "";
 
-    // Invalidate in-flight requests FIRST, before any async work: a
-    // stream finishing while the file is being read/parsed must not be
-    // able to persist over (or be overwritten by) the imported data.
-    // Their completion callbacks become no-ops from this point.
-    invalidateAllRequests();
-
+    let parsed: unknown;
+    let validated: { conversations: Conversation[]; folders: Folder[] };
     try {
-      const data = JSON.parse(await file.text());
-
-      // Validates the ENTIRE payload and atomically REPLACES all local
-      // data in one IndexedDB transaction (lib/storage.ts). An invalid
-      // file throws before any write, so existing data is untouched -
-      // no partial imports, no silent merging of stale conversations.
-      await replaceDatabase(data);
-
-      await refresh();
-      setNotice("Import completed. Previous local data was replaced.");
-
+      parsed = JSON.parse(await file.text());
+      validated = validateImportData(parsed);
     } catch {
       setNotice("That file is not a valid ShankarGPT version 1 export. Nothing was imported.");
+      return;
     }
+
+    // If local data already exists, ask for explicit confirmation showing
+    // backup vs current counts instead of silently wiping everything.
+    if (conversationsRef.current.length > 0 || folders.length > 0) {
+      const messageCount = validated.conversations.reduce(
+        (sum, c) => sum + c.messages.length,
+        0
+      );
+      setPendingImport({
+        fileName: file.name,
+        rawData: parsed,
+        conversations: validated.conversations.length,
+        folders: validated.folders.length,
+        messages: messageCount,
+      });
+      return;
+    }
+
+    await executeImport(parsed);
+  };
+
+  const cancelPendingImport = () => {
+    if (importBusyRef.current) return;
+    setPendingImport(null);
   };
 
   const applyBulkViewUpdates = (
@@ -2484,18 +2814,38 @@ export default function Home() {
     if (saved) closeBulkDialog();
   };
 
+  const activeSearchQuery = showArchived ? archivedQuery : query;
+  const isSearchActive = activeSearchQuery.trim().length > 0;
+  const lastAssistantId = lastAssistant?.id ?? null;
+  const inputLength = input.length;
+  const overCharLimit = inputLength > MAX_MESSAGE_CHARS;
+  const showCharCounter = inputLength >= CHAR_WARN_THRESHOLD;
+
   return (
-    <main className="app-shell">
+    <div className="app-shell">
+      <a href="#message-composer" className="skip-link">
+        Skip to message composer
+      </a>
+
+      {mobileMenu && (
+        <div
+          className="mobile-backdrop"
+          aria-hidden="true"
+          onClick={() => setMobileMenu(false)}
+        />
+      )}
 
       <aside
         id="conversation-sidebar"
         aria-label="Conversation navigation"
         className={`sidebar ${
           sidebarOpen ? "expanded" : "collapsed"
-        } ${mobileMenu ? "mobile-visible" : ""}`}
+        } ${mobileMenu ? "mobile-visible" : ""} ${
+          selectionMode || selectedCount > 0 ? "selection-active" : ""
+        }`}
       >
         <div className="brand-row">
-          <div className="brand-mark">
+          <div className="brand-mark" aria-hidden="true">
             <span>S</span>
           </div>
 
@@ -2507,6 +2857,7 @@ export default function Home() {
           )}
 
           <button
+            type="button"
             className="icon-button sidebar-toggle"
             aria-label={sidebarOpen ? "Collapse sidebar" : "Expand sidebar"}
             onClick={() => {
@@ -2523,31 +2874,91 @@ export default function Home() {
           </button>
         </div>
 
-        <button className="new-chat" onClick={newChat}>
+        <button type="button" className="new-chat" onClick={newChat}>
           <Plus size={17} />
           {sidebarOpen && <span>New conversation</span>}
           <kbd>⌘ K</kbd>
         </button>
 
         {sidebarOpen && (
-          <div className="sidebar-search">
-            <Search size={15} />
-            <input
-              ref={searchRef}
-              value={showArchived ? archivedQuery : query}
-              onChange={e => updateSearch(e.target.value)}
-              placeholder={
-                showArchived
-                  ? "Search archived conversations"
-                  : "Search conversations"
-              }
-              aria-label={
-                showArchived
-                  ? "Search archived conversations"
-                  : "Search conversations"
-              }
-            />
-            <span>/</span>
+          <div className="sidebar-search-wrap">
+            <div className="sidebar-search">
+              <Search size={15} aria-hidden="true" />
+              <input
+                ref={searchRef}
+                value={activeSearchQuery}
+                onChange={e => updateSearch(e.target.value)}
+                placeholder={
+                  showArchived
+                    ? "Search archived chats"
+                    : "Search conversations"
+                }
+                aria-label={
+                  showArchived
+                    ? "Search archived conversations"
+                    : "Search conversations"
+                }
+              />
+              {isSearchActive ? (
+                <button
+                  type="button"
+                  className="search-clear"
+                  aria-label="Clear search"
+                  title="Clear search"
+                  onClick={() => {
+                    updateSearch("");
+                    searchRef.current?.focus();
+                  }}
+                >
+                  <X size={13} />
+                </button>
+              ) : (
+                <span aria-hidden="true">/</span>
+              )}
+            </div>
+
+            {(folderCounts.pinned > 0 || quickFilter === "pinned" || isSearchActive) && (
+              <div className="search-filters" role="group" aria-label="Conversation filters">
+                <button
+                  type="button"
+                  className={`filter-chip ${quickFilter === "all" ? "active" : ""}`}
+                  aria-pressed={quickFilter === "all"}
+                  onClick={() => setQuickFilter("all")}
+                >
+                  All
+                </button>
+                <button
+                  type="button"
+                  className={`filter-chip ${quickFilter === "pinned" ? "active" : ""}`}
+                  aria-pressed={quickFilter === "pinned"}
+                  onClick={() => setQuickFilter(prev => prev === "pinned" ? "all" : "pinned")}
+                >
+                  <Pin size={11} aria-hidden="true" /> Pinned
+                </button>
+                {isSearchActive && (
+                  <>
+                    <span className="filter-divider" aria-hidden="true" />
+                    {(
+                      [
+                        { id: "all", label: "Any" },
+                        { id: "user", label: "You" },
+                        { id: "assistant", label: "AI" },
+                      ] as const
+                    ).map(item => (
+                      <button
+                        key={item.id}
+                        type="button"
+                        className={`filter-chip ${searchScope === item.id ? "active" : ""}`}
+                        aria-pressed={searchScope === item.id}
+                        onClick={() => setSearchScope(item.id)}
+                      >
+                        {item.label}
+                      </button>
+                    ))}
+                  </>
+                )}
+              </div>
+            )}
           </div>
         )}
 
@@ -2771,7 +3182,13 @@ export default function Home() {
             )}
 
             <div className="section-label recent-label">
-              <span>{showArchived ? "ARCHIVED" : "RECENT"}</span>
+              <span>
+                {showArchived
+                  ? "ARCHIVED"
+                  : quickFilter === "pinned"
+                    ? "PINNED"
+                    : "CONVERSATIONS"}
+              </span>
               <button
                 type="button"
                 className="selection-mode-toggle"
@@ -2789,56 +3206,278 @@ export default function Home() {
             {visible.length === 0 ? (
               <p className="empty-side" aria-live="polite">
                 {query
-                  ? "No matching conversations in this view"
-                  : activeFolder === "all"
-                    ? "Your conversations will appear here."
-                    : activeFolder === "unfiled"
-                      ? "No unfiled conversations."
-                      : "This folder is empty. Move a conversation here from its menu."}
+                  ? "No matching conversations in this view."
+                  : quickFilter === "pinned"
+                    ? "No pinned conversations here yet."
+                    : activeFolder === "all"
+                      ? "Your conversations will appear here."
+                      : activeFolder === "unfiled"
+                        ? "No unfiled conversations."
+                        : "This folder is empty. Move a conversation here from its menu."}
               </p>
             ) : (
-              visible.map(c => (
-                <div
-                  className={`conversation-link ${
-                    activeId === c.id ? "selected" : ""
-                  }`}
-                  key={c.id}
-                  data-conv-menu={c.id}
-                >
-                  {renamingId === c.id ? (
-                    <InlineEditForm
+              visible.map(c => {
+                const snippet = isSearchActive
+                  ? findMatchSnippet(c, query, searchScope)
+                  : null;
+                const folderName =
+                  activeFolder === "all" && c.folderId
+                    ? folderNameMap.get(c.folderId)
+                    : undefined;
+                const isStreaming = streamingIds.has(c.id);
+                return (
+                  <div
+                    className={`conversation-link ${
+                      activeId === c.id ? "selected" : ""
+                    } ${c.pinned ? "is-pinned" : ""}`}
+                    key={c.id}
+                    data-conv-menu={c.id}
+                  >
+                    {renamingId === c.id ? (
+                      <InlineEditForm
+                        key={c.id}
+                        className="rename-form"
+                        initialValue={c.title}
+                        label="Conversation title"
+                        saveLabel="Save title"
+                        cancelLabel="Cancel rename"
+                        maxLength={MAX_CONVERSATION_TITLE_LENGTH}
+                        onSave={title => commitRename(c, title)}
+                        onClose={() => setRenamingId(null)}
+                      />
+                    ) : (
+                      <>
+                        <input
+                          type="checkbox"
+                          className="conversation-checkbox"
+                          aria-label={`Select ${c.title}`}
+                          data-selection-id={c.id}
+                          title="Select conversation"
+                          checked={selectedIds.has(c.id)}
+                          disabled={bulkBusy}
+                          onClick={event => event.stopPropagation()}
+                          onChange={() => toggleSelection(c.id)}
+                        />
+                        <button
+                          type="button"
+                          className={`conversation-open ${snippet || folderName ? "has-subline" : ""}`}
+                          onClick={() => openConversation(c.id)}
+                        >
+                          {isStreaming ? (
+                            <span className="conv-streaming-dot" aria-label="Generating" />
+                          ) : c.pinned ? (
+                            <Pin size={13} className="conv-pin-icon" aria-label="Pinned" />
+                          ) : (
+                            <MessageSquarePlus size={14} aria-hidden="true" />
+                          )}
+                          <span className="conv-copy">
+                            <span className="conv-title">
+                              <HighlightText text={c.title} query={query} />
+                            </span>
+                            {snippet ? (
+                              <small className="conv-snippet">
+                                <b>{snippet.role === "user" ? "You:" : "AI:"}</b>{" "}
+                                {snippet.before}
+                                <mark className="search-mark">{snippet.match}</mark>
+                                {snippet.after}
+                              </small>
+                            ) : folderName ? (
+                              <small className="conv-folder-tag">
+                                <FolderIcon size={10} aria-hidden="true" /> {folderName}
+                              </small>
+                            ) : null}
+                          </span>
+                        </button>
+
+                        <button
+                          type="button"
+                          className="more-button"
+                          ref={el => {
+                            if (el) menuTriggerRefs.current.set(c.id, el);
+                            else menuTriggerRefs.current.delete(c.id);
+                          }}
+                          aria-haspopup="menu"
+                          aria-expanded={openMenuId === c.id}
+                          aria-label={`Conversation actions for ${c.title}`}
+                          onClick={() =>
+                            setOpenMenuId(prev => (prev === c.id ? null : c.id))
+                          }
+                        >
+                          <MoreHorizontal size={16} />
+                        </button>
+
+                        {openMenuId === c.id && (
+                          <div
+                            className="conv-menu"
+                            role="menu"
+                            aria-label={`Actions for ${c.title}`}
+                            onKeyDown={menuKeyDown}
+                          >
+                            <button
+                              type="button"
+                              role="menuitem"
+                              className="conv-menu-item"
+                              data-menu-item
+                              autoFocus
+                              onClick={() => {
+                                setOpenMenuId(null);
+                                setRenamingId(c.id);
+                              }}
+                            >
+                              <Pencil size={14} /> Rename
+                            </button>
+                            <button
+                              type="button"
+                              role="menuitem"
+                              className="conv-menu-item"
+                              data-menu-item
+                              onClick={() => {
+                                setOpenMenuId(null);
+                                void togglePin(c);
+                              }}
+                            >
+                              {c.pinned ? (
+                                <PinOff size={14} />
+                              ) : (
+                                <Pin size={14} />
+                              )}
+                              {c.pinned ? "Unpin" : "Pin"}
+                            </button>
+                            <button
+                              type="button"
+                              role="menuitem"
+                              className="conv-menu-item"
+                              data-menu-item
+                              onClick={() =>
+                                openMoveDialog(latestConversation(c))
+                              }
+                            >
+                              <FolderInput size={14} /> Move to folder
+                            </button>
+                            {c.folderId && (
+                              <button
+                                type="button"
+                                role="menuitem"
+                                className="conv-menu-item"
+                                data-menu-item
+                                onClick={() => {
+                                  setOpenMenuId(null);
+                                  void moveConversation(
+                                    latestConversation(c),
+                                    null
+                                  );
+                                }}
+                              >
+                                <FolderOpen size={14} /> Remove from folder
+                              </button>
+                            )}
+                            <button
+                              type="button"
+                              role="menuitem"
+                              className="conv-menu-item"
+                              data-menu-item
+                              onClick={() => {
+                                setOpenMenuId(null);
+                                exportConversationMarkdown(latestConversation(c));
+                              }}
+                            >
+                              <FileText size={14} /> Export Markdown
+                            </button>
+                            <button
+                              type="button"
+                              role="menuitem"
+                              className="conv-menu-item"
+                              data-menu-item
+                              onClick={() => {
+                                setOpenMenuId(null);
+                                void archiveConversation(latestConversation(c));
+                              }}
+                            >
+                              <Archive size={14} /> Archive
+                            </button>
+                            <button
+                              type="button"
+                              role="menuitem"
+                              className="conv-menu-item danger"
+                              data-menu-item
+                              onClick={() => {
+                                setOpenMenuId(null);
+                                setConfirmDelete(c);
+                              }}
+                            >
+                              <Trash2 size={14} /> Delete
+                            </button>
+                          </div>
+                        )}
+                      </>
+                    )}
+                  </div>
+                );
+              })
+            )}
+            </div>
+            )}
+
+            {showArchived && (
+              archivedVisible.length === 0 ? (
+                <p className="empty-side archived-empty" aria-live="polite">
+                  {archivedQuery.trim()
+                    ? "No matching archived conversations"
+                    : quickFilter === "pinned"
+                      ? "No pinned archived conversations."
+                      : "No archived conversations. Archive a conversation to keep it here."}
+                </p>
+              ) : (
+                archivedVisible.map(c => {
+                  const snippet = isSearchActive
+                    ? findMatchSnippet(c, archivedQuery, searchScope)
+                    : null;
+                  return (
+                    <div
+                      className={`conversation-link archived-conversation ${
+                        activeId === c.id ? "selected" : ""
+                      }`}
                       key={c.id}
-                      className="rename-form"
-                      initialValue={c.title}
-                      label="Conversation title"
-                      saveLabel="Save title"
-                      cancelLabel="Cancel rename"
-                      maxLength={MAX_CONVERSATION_TITLE_LENGTH}
-                      onSave={title => commitRename(c, title)}
-                      onClose={() => setRenamingId(null)}
-                    />
-                  ) : (
-                    <>
+                      data-conv-menu={c.id}
+                    >
                       <input
                         type="checkbox"
                         className="conversation-checkbox"
                         aria-label={`Select ${c.title}`}
                         data-selection-id={c.id}
-                        title="Select conversation"
+                        title="Select archived conversation"
                         checked={selectedIds.has(c.id)}
                         disabled={bulkBusy}
                         onClick={event => event.stopPropagation()}
                         onChange={() => toggleSelection(c.id)}
                       />
                       <button
-                        className="conversation-open"
-                        onClick={() => openConversation(c.id)}
+                        type="button"
+                        className="conversation-open archived-open"
+                        onClick={() => openArchivedConversation(c)}
                       >
-                        <MessageSquarePlus size={15} />
-                        <span>{c.title}</span>
+                        <Archive size={14} aria-hidden="true" />
+                        <span className="archived-copy">
+                          <span>
+                            <HighlightText text={c.title} query={archivedQuery} />
+                          </span>
+                          {snippet ? (
+                            <small className="conv-snippet">
+                              <b>{snippet.role === "user" ? "You:" : "AI:"}</b>{" "}
+                              {snippet.before}
+                              <mark className="search-mark">{snippet.match}</mark>
+                              {snippet.after}
+                            </small>
+                          ) : (
+                            <small suppressHydrationWarning>
+                              Updated {formatConversationDate(c.updatedAt ?? c.createdAt)}
+                            </small>
+                          )}
+                        </span>
                       </button>
 
                       <button
+                        type="button"
                         className="more-button"
                         ref={el => {
                           if (el) menuTriggerRefs.current.set(c.id, el);
@@ -2846,9 +3485,12 @@ export default function Home() {
                         }}
                         aria-haspopup="menu"
                         aria-expanded={openMenuId === c.id}
-                        aria-label={`Conversation actions for ${c.title}`}
+                        aria-label={`Archived conversation actions for ${c.title}`}
+                        title="Archived conversation actions"
                         onClick={() =>
-                          setOpenMenuId(prev => (prev === c.id ? null : c.id))
+                          setOpenMenuId(previous =>
+                            previous === c.id ? null : c.id
+                          )
                         }
                       >
                         <MoreHorizontal size={16} />
@@ -2858,7 +3500,7 @@ export default function Home() {
                         <div
                           className="conv-menu"
                           role="menu"
-                          aria-label={`Actions for ${c.title}`}
+                          aria-label={`Archived actions for ${c.title}`}
                           onKeyDown={menuKeyDown}
                         >
                           <button
@@ -2869,10 +3511,10 @@ export default function Home() {
                             autoFocus
                             onClick={() => {
                               setOpenMenuId(null);
-                              setRenamingId(c.id);
+                              void restoreConversation(latestConversation(c));
                             }}
                           >
-                            <Pencil size={14} /> Rename
+                            <ArchiveRestore size={14} /> Restore
                           </button>
                           <button
                             type="button"
@@ -2881,55 +3523,10 @@ export default function Home() {
                             data-menu-item
                             onClick={() => {
                               setOpenMenuId(null);
-                              void togglePin(c);
+                              exportConversationMarkdown(latestConversation(c));
                             }}
                           >
-                            {c.pinned ? (
-                              <PinOff size={14} />
-                            ) : (
-                              <Pin size={14} />
-                            )}
-                            {c.pinned ? "Unpin" : "Pin"}
-                          </button>
-                          <button
-                            type="button"
-                            role="menuitem"
-                            className="conv-menu-item"
-                            data-menu-item
-                            onClick={() =>
-                              openMoveDialog(latestConversation(c))
-                            }
-                          >
-                            <FolderInput size={14} /> Move to folder
-                          </button>
-                          {c.folderId && (
-                            <button
-                              type="button"
-                              role="menuitem"
-                              className="conv-menu-item"
-                              data-menu-item
-                              onClick={() => {
-                                setOpenMenuId(null);
-                                void moveConversation(
-                                  latestConversation(c),
-                                  null
-                                );
-                              }}
-                            >
-                              <FolderOpen size={14} /> Remove from folder
-                            </button>
-                          )}
-                          <button
-                            type="button"
-                            role="menuitem"
-                            className="conv-menu-item"
-                            data-menu-item
-                            onClick={() => {
-                              setOpenMenuId(null);
-                              void archiveConversation(latestConversation(c));
-                            }}
-                          >
-                            <Archive size={14} /> Archive
+                            <FileText size={14} /> Export Markdown
                           </button>
                           <button
                             type="button"
@@ -2938,116 +3535,16 @@ export default function Home() {
                             data-menu-item
                             onClick={() => {
                               setOpenMenuId(null);
-                              setConfirmDelete(c);
+                              setConfirmArchivedDelete(c);
                             }}
                           >
-                            <Trash2 size={14} /> Delete
+                            <Trash2 size={14} /> Delete permanently
                           </button>
                         </div>
                       )}
-                    </>
-                  )}
-                </div>
-              ))
-            )}
-            </div>
-            )}
-
-            {showArchived && (
-              archivedVisible.length === 0 ? (
-                <p className="empty-side archived-empty" aria-live="polite">
-                  {archivedQuery.trim()
-                    ? "No matching archived conversations"
-                    : "No archived conversations. Archive a conversation to keep it here."}
-                </p>
-              ) : (
-                archivedVisible.map(c => (
-                  <div
-                    className={`conversation-link archived-conversation ${
-                      activeId === c.id ? "selected" : ""
-                    }`}
-                    key={c.id}
-                    data-conv-menu={c.id}
-                  >
-                    <input
-                      type="checkbox"
-                      className="conversation-checkbox"
-                      aria-label={`Select ${c.title}`}
-                      data-selection-id={c.id}
-                      title="Select archived conversation"
-                      checked={selectedIds.has(c.id)}
-                      disabled={bulkBusy}
-                      onClick={event => event.stopPropagation()}
-                      onChange={() => toggleSelection(c.id)}
-                    />
-                    <button
-                      className="conversation-open archived-open"
-                      onClick={() => openArchivedConversation(c)}
-                    >
-                      <Archive size={15} />
-                      <span className="archived-copy">
-                        <span>{c.title}</span>
-                        <small suppressHydrationWarning>
-                          Updated {formatConversationDate(c.updatedAt ?? c.createdAt)}
-                        </small>
-                      </span>
-                    </button>
-
-                    <button
-                      className="more-button"
-                      ref={el => {
-                        if (el) menuTriggerRefs.current.set(c.id, el);
-                        else menuTriggerRefs.current.delete(c.id);
-                      }}
-                      aria-haspopup="menu"
-                      aria-expanded={openMenuId === c.id}
-                      aria-label={`Archived conversation actions for ${c.title}`}
-                      title="Archived conversation actions"
-                      onClick={() =>
-                        setOpenMenuId(previous =>
-                          previous === c.id ? null : c.id
-                        )
-                      }
-                    >
-                      <MoreHorizontal size={16} />
-                    </button>
-
-                    {openMenuId === c.id && (
-                      <div
-                        className="conv-menu"
-                        role="menu"
-                        aria-label={`Archived actions for ${c.title}`}
-                        onKeyDown={menuKeyDown}
-                      >
-                        <button
-                          type="button"
-                          role="menuitem"
-                          className="conv-menu-item"
-                          data-menu-item
-                          autoFocus
-                          onClick={() => {
-                            setOpenMenuId(null);
-                            void restoreConversation(latestConversation(c));
-                          }}
-                        >
-                          <ArchiveRestore size={14} /> Restore
-                        </button>
-                        <button
-                          type="button"
-                          role="menuitem"
-                          className="conv-menu-item danger"
-                          data-menu-item
-                          onClick={() => {
-                            setOpenMenuId(null);
-                            setConfirmArchivedDelete(c);
-                          }}
-                        >
-                          <Trash2 size={14} /> Delete permanently
-                        </button>
-                      </div>
-                    )}
-                  </div>
-                ))
+                    </div>
+                  );
+                })
               )
             )}
           </div>
@@ -3055,8 +3552,12 @@ export default function Home() {
 
         <div className="sidebar-bottom">
           <button
+            type="button"
             className="nav-item"
-            onClick={() => setSettingsOpen(true)}
+            onClick={() => {
+              setSettingsOpen(true);
+              setMobileMenu(false);
+            }}
           >
             <Settings2 size={17} />
             {sidebarOpen && "Settings"}
@@ -3065,7 +3566,7 @@ export default function Home() {
           <div className="local-note">
             {sidebarOpen && (
               <>
-                <span className="local-dot" />
+                <span className="local-dot" aria-hidden="true" />
                 Stored on this device
               </>
             )}
@@ -3073,11 +3574,12 @@ export default function Home() {
         </div>
       </aside>
 
-      <section className="main-panel">
+      <main className="main-panel">
 
         <header className="topbar">
           <div className="top-left">
             <button
+              type="button"
               className="icon-button mobile-menu-button"
               aria-label={mobileMenu ? "Close navigation" : "Open navigation"}
               aria-expanded={mobileMenu}
@@ -3091,10 +3593,34 @@ export default function Home() {
             </button>
 
             <span className="crumb">Workspace</span>
-            <span className="crumb-slash">/</span>
-            <span className="crumb-current">
-              {active ? active.title : "New conversation"}
-            </span>
+            <span className="crumb-slash" aria-hidden="true">/</span>
+
+            {active && headerRenaming && !activeArchived ? (
+              <div className="header-rename-wrap">
+                <InlineEditForm
+                  key={`header-${active.id}`}
+                  className="rename-form header-rename-form"
+                  initialValue={active.title}
+                  label="Conversation title"
+                  saveLabel="Save title"
+                  cancelLabel="Cancel rename"
+                  maxLength={MAX_CONVERSATION_TITLE_LENGTH}
+                  hint=""
+                  onSave={title => commitRename(active, title)}
+                  onClose={() => setHeaderRenaming(false)}
+                />
+              </div>
+            ) : (
+              <span
+                className={`crumb-current ${active && !activeArchived ? "editable-title" : ""}`}
+                title={active ? active.title : "New conversation"}
+                onClick={() => {
+                  if (active && !activeArchived) setHeaderRenaming(true);
+                }}
+              >
+                {active ? active.title : "New conversation"}
+              </span>
+            )}
 
             {active && (
               <span className="topbar-core" aria-hidden="true">
@@ -3105,16 +3631,14 @@ export default function Home() {
 
           <div className="top-right">
             <div className="model-pill">
-              <span className="model-dot" />
+              <span className="model-dot" aria-hidden="true" />
 
               <select
                 value={model}
                 onChange={e => {
                   const nextModel = e.target.value;
                   if (!isChatMode(nextModel)) return;
-                  setModel(nextModel);
-                  modelRef.current = nextModel;
-                  localStorage.setItem("koppugpt-model", nextModel);
+                  selectMode(nextModel);
                 }}
                 aria-label="Choose ShankarGPT response mode"
               >
@@ -3125,24 +3649,172 @@ export default function Home() {
                 ))}
               </select>
 
-              <ChevronDown size={13} />
+              <ChevronDown size={13} aria-hidden="true" />
             </div>
 
+            {active && (
+              <div className="header-menu-wrap" data-header-menu>
+                <button
+                  type="button"
+                  className="icon-button"
+                  aria-haspopup="menu"
+                  aria-expanded={headerMenuOpen}
+                  aria-label="Conversation options"
+                  title="Conversation options"
+                  onClick={() => setHeaderMenuOpen(v => !v)}
+                >
+                  <MoreHorizontal size={18} />
+                </button>
+                {headerMenuOpen && (
+                  <div
+                    className="conv-menu header-conv-menu"
+                    role="menu"
+                    aria-label="Current conversation options"
+                    onKeyDown={menuKeyDown}
+                  >
+                    {!activeArchived && (
+                      <>
+                        <button
+                          type="button"
+                          role="menuitem"
+                          className="conv-menu-item"
+                          data-menu-item
+                          autoFocus
+                          onClick={() => {
+                            setHeaderMenuOpen(false);
+                            setHeaderRenaming(true);
+                          }}
+                        >
+                          <Pencil size={14} /> Rename
+                        </button>
+                        <button
+                          type="button"
+                          role="menuitem"
+                          className="conv-menu-item"
+                          data-menu-item
+                          onClick={() => {
+                            setHeaderMenuOpen(false);
+                            void togglePin(latestConversation(active));
+                          }}
+                        >
+                          {active.pinned ? <PinOff size={14} /> : <Pin size={14} />}
+                          {active.pinned ? "Unpin" : "Pin"}
+                        </button>
+                        <button
+                          type="button"
+                          role="menuitem"
+                          className="conv-menu-item"
+                          data-menu-item
+                          onClick={() => {
+                            setHeaderMenuOpen(false);
+                            openMoveDialog(latestConversation(active));
+                          }}
+                        >
+                          <FolderInput size={14} /> Move to folder
+                        </button>
+                      </>
+                    )}
+                    <button
+                      type="button"
+                      role="menuitem"
+                      className="conv-menu-item"
+                      data-menu-item
+                      onClick={() => {
+                        setHeaderMenuOpen(false);
+                        exportConversationMarkdown(latestConversation(active));
+                      }}
+                    >
+                      <FileText size={14} /> Export Markdown
+                    </button>
+                    <button
+                      type="button"
+                      role="menuitem"
+                      className="conv-menu-item"
+                      data-menu-item
+                      onClick={() => {
+                        setHeaderMenuOpen(false);
+                        exportConversationJson(latestConversation(active));
+                      }}
+                    >
+                      <Download size={14} /> Export JSON
+                    </button>
+                    {activeArchived ? (
+                      <button
+                        type="button"
+                        role="menuitem"
+                        className="conv-menu-item"
+                        data-menu-item
+                        onClick={() => {
+                          setHeaderMenuOpen(false);
+                          void restoreConversation(latestConversation(active));
+                        }}
+                      >
+                        <ArchiveRestore size={14} /> Restore
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        role="menuitem"
+                        className="conv-menu-item"
+                        data-menu-item
+                        onClick={() => {
+                          setHeaderMenuOpen(false);
+                          void archiveConversation(latestConversation(active));
+                        }}
+                      >
+                        <Archive size={14} /> Archive
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      role="menuitem"
+                      className="conv-menu-item danger"
+                      data-menu-item
+                      onClick={() => {
+                        setHeaderMenuOpen(false);
+                        if (activeArchived) setConfirmArchivedDelete(active);
+                        else setConfirmDelete(active);
+                      }}
+                    >
+                      <Trash2 size={14} /> {activeArchived ? "Delete permanently" : "Delete"}
+                    </button>
+                  </div>
+                )}
+              </div>
+            )}
+
             <button
+              type="button"
               className="icon-button"
-              onClick={() =>
-                setTheme(t => t === "dark" ? "light" : "dark")
-              }
-              aria-label="Toggle theme"
+              onClick={() => setThemePref(theme === "dark" ? "light" : "dark")}
+              aria-label={`Switch to ${theme === "dark" ? "light" : "dark"} theme`}
+              title={`Switch to ${theme === "dark" ? "light" : "dark"} theme`}
             >
               {theme === "dark" ? <Sun size={17} /> : <Moon size={17} />}
             </button>
           </div>
         </header>
 
+        {apiConfigured === false && !serviceBannerDismissed && (
+          <div className="service-banner" role="status">
+            <AlertTriangle size={14} aria-hidden="true" />
+            <span>
+              The AI service is currently unavailable. You can still browse,
+              organize, and export your saved conversations.
+            </span>
+            <button
+              type="button"
+              aria-label="Dismiss service status banner"
+              onClick={() => setServiceBannerDismissed(true)}
+            >
+              <X size={14} />
+            </button>
+          </div>
+        )}
+
         {activeArchived && active && (
           <div className="archived-banner" role="status">
-            <Archive size={15} />
+            <Archive size={15} aria-hidden="true" />
             <span>Archived conversation — restore it to continue.</span>
             <button
               type="button"
@@ -3153,175 +3825,209 @@ export default function Home() {
           </div>
         )}
 
-        <div
-          ref={chatScrollRef}
-          className={`chat-scroll ${
-            active ? "has-chat" : "welcome"
-          }`}
-          onScroll={e => {
-            const el = e.currentTarget;
-            stickToBottomRef.current =
-              el.scrollHeight - el.scrollTop - el.clientHeight < 150;
-          }}
-        >
-          {!active ? (
-            <div className="welcome-wrap welcome-v2">
-              <div className="welcome-brand hero-in">
-                <span className="welcome-brand-mark" aria-hidden="true">
-                  S
-                </span>
-                <span className="welcome-brand-name">ShankarGPT</span>
-              </div>
-
-              <div
-                className="welcome-kicker hero-in"
-                style={{ animationDelay: "60ms" }}
-              >
-                <span className="welcome-live-dot" aria-hidden="true" />
-                <span suppressHydrationWarning>{greeting}</span>
-                <span aria-hidden="true">·</span>
-                <span>THINK BEYOND ANSWERS</span>
-              </div>
-
-              <div
-                className="welcome-orbit hero-in"
-                style={{ animationDelay: "120ms" }}
-                aria-hidden="true"
-              >
-                <PlasmaCore state={coreState} variant="hero" theme={theme} />
-              </div>
-
-              <div
-                className="welcome-heading hero-in"
-                style={{ animationDelay: "200ms" }}
-              >
-                <h1>
-                  What can I help
-                  <br />
-                  you with <em>today?</em>
-                </h1>
-                <p className="welcome-sub">
-                  Think beyond answers. Learn something difficult, build
-                  something useful, and turn a half-formed thought into your
-                  next big idea.
-                </p>
-              </div>
-
-              <section
-                className="starter-section hero-in"
-                style={{ animationDelay: "260ms" }}
-                aria-label="Suggested ways to get started"
-              >
-                <div className="starter-section-head">
-                  <span>GETTING STARTED</span>
-                  <span>Choose a starting point</span>
+        <div className="chat-stage">
+          <div
+            ref={chatScrollRef}
+            className={`chat-scroll ${
+              active ? "has-chat" : "welcome"
+            }`}
+            onScroll={e => {
+              const el = e.currentTarget;
+              const distanceFromBottom =
+                el.scrollHeight - el.scrollTop - el.clientHeight;
+              stickToBottomRef.current = distanceFromBottom < 150;
+              setShowScrollDown(Boolean(active) && distanceFromBottom > 260);
+            }}
+          >
+            {!active ? (
+              <div className="welcome-wrap welcome-v2">
+                <div className="welcome-brand hero-in">
+                  <span className="welcome-brand-mark" aria-hidden="true">
+                    S
+                  </span>
+                  <span className="welcome-brand-name">ShankarGPT</span>
                 </div>
 
-                <div className="starter-grid">
-                  {[
-                    {
-                      label: "01 / LEARN",
-                      title: "Learn something new",
-                      description: "Make complex topics feel simple.",
-                      prompt:
-                        "Teach me a difficult concept in simple language, using examples and a short quiz to test my understanding.",
-                      Icon: BookOpen,
-                    },
-                    {
-                      label: "02 / BUILD",
-                      title: "Build a project",
-                      description: "Turn an idea into a real project.",
-                      prompt:
-                        "Help me build a practical project from scratch. Start with an achievable plan, required tools, and step-by-step instructions.",
-                      Icon: Hammer,
-                    },
-                    {
-                      label: "03 / SOLVE",
-                      title: "Solve a problem",
-                      description: "Break down problems and explore solutions.",
-                      prompt:
-                        "Help me solve a challenging problem. Break it into smaller parts, compare possible approaches, and explain the solution.",
-                      Icon: Compass,
-                    },
-                    {
-                      label: "04 / CREATE",
-                      title: "Create something",
-                      description: "Explore ideas, writing and possibilities.",
-                      prompt:
-                        "Help me create something original. Suggest three distinctive ideas and help me develop the strongest one.",
-                      Icon: Sparkles,
-                    },
-                  ].map(({ label, title, description, prompt, Icon }) => (
+                <div
+                  className="welcome-orbit hero-in"
+                  style={{ animationDelay: "80ms" }}
+                  aria-hidden="true"
+                >
+                  <PlasmaCore state={coreState} variant="hero" theme={theme} />
+                </div>
+
+                <div
+                  className="welcome-heading hero-in"
+                  style={{ animationDelay: "150ms" }}
+                >
+                  <h1>
+                    What can I help
+                    <br />
+                    you with <em>today?</em>
+                  </h1>
+                  <p className="welcome-sub">
+                    Think beyond answers. Learn something difficult, build
+                    something useful, and turn a half-formed thought into your
+                    next big idea.
+                  </p>
+                </div>
+
+                <div
+                  className="welcome-modes hero-in"
+                  style={{ animationDelay: "200ms" }}
+                  role="group"
+                  aria-label="Quick response mode selector"
+                >
+                  {MODEL_OPTIONS.map(option => (
                     <button
+                      key={option.value}
                       type="button"
-                      className="starter-card"
-                      key={label}
-                      aria-label={`Start: ${title}`}
-                      onClick={() => send(prompt)}
+                      className={`welcome-mode-pill ${model === option.value ? "active" : ""}`}
+                      aria-pressed={model === option.value}
+                      title={option.description}
+                      onClick={() => selectMode(option.value)}
                     >
-                      <span className="starter-card-icon" aria-hidden="true">
-                        <Icon size={19} strokeWidth={1.7} />
-                      </span>
-
-                      <span className="starter-card-copy">
-                        <small>{label}</small>
-                        <strong>{title}</strong>
-                        <span>{description}</span>
-                      </span>
-
-                      <span className="starter-card-arrow" aria-hidden="true">
-                        <ArrowUp size={16} />
-                      </span>
+                      {option.shortLabel}
                     </button>
                   ))}
                 </div>
-              </section>
 
-              <div
-                className="welcome-trust hero-in"
-                style={{ animationDelay: "360ms" }}
-              >
-                <span>
-                  <Zap size={13} /> Intelligent AI assistance
-                </span>
-                <i aria-hidden="true" />
-                <span>
-                  <span className="trust-device-dot" aria-hidden="true" />
-                  Conversation history saved on this device
-                </span>
+                <section
+                  className="starter-section hero-in"
+                  style={{ animationDelay: "250ms" }}
+                  aria-label="Suggested ways to get started"
+                >
+                  <div className="starter-section-head">
+                    <span>GETTING STARTED</span>
+                    <span suppressHydrationWarning>{greeting}</span>
+                  </div>
+
+                  <div className="starter-grid">
+                    {[
+                      {
+                        label: "01 / LEARN",
+                        title: "Learn something new",
+                        description: "Break down a complex topic with examples and a quick quiz.",
+                        prompt:
+                          "Teach me a difficult concept in simple language, using examples and a short quiz to test my understanding.",
+                        Icon: BookOpen,
+                      },
+                      {
+                        label: "02 / BUILD",
+                        title: "Build a project",
+                        description: "Go from idea to practical plan and step-by-step build.",
+                        prompt:
+                          "Help me build a practical project from scratch. Start with an achievable plan, required tools, and step-by-step instructions.",
+                        Icon: Hammer,
+                      },
+                      {
+                        label: "03 / SOLVE",
+                        title: "Solve a problem",
+                        description: "Decompose tough problems and compare approaches clearly.",
+                        prompt:
+                          "Help me solve a challenging problem. Break it into smaller parts, compare possible approaches, and explain the solution.",
+                        Icon: Compass,
+                      },
+                      {
+                        label: "04 / CREATE",
+                        title: "Create something",
+                        description: "Brainstorm distinctive ideas, writing, and concepts.",
+                        prompt:
+                          "Help me create something original. Suggest three distinctive ideas and help me develop the strongest one.",
+                        Icon: Sparkles,
+                      },
+                    ].map(({ label, title, description, prompt, Icon }) => (
+                      <button
+                        type="button"
+                        className="starter-card"
+                        key={label}
+                        aria-label={`Start: ${title}`}
+                        onClick={() => send(prompt)}
+                      >
+                        <span className="starter-card-icon" aria-hidden="true">
+                          <Icon size={18} strokeWidth={1.7} />
+                        </span>
+
+                        <span className="starter-card-copy">
+                          <small>{label}</small>
+                          <strong>{title}</strong>
+                          <span>{description}</span>
+                        </span>
+
+                        <span className="starter-card-arrow" aria-hidden="true">
+                          <ArrowUp size={15} />
+                        </span>
+                      </button>
+                    ))}
+                  </div>
+                </section>
+
+                <div
+                  className="welcome-trust hero-in"
+                  style={{ animationDelay: "320ms" }}
+                >
+                  <span>
+                    <Zap size={13} aria-hidden="true" /> Intelligent AI assistance
+                  </span>
+                  <i aria-hidden="true" />
+                  <span>
+                    <span className="trust-device-dot" aria-hidden="true" />
+                    Conversation history saved on this device
+                  </span>
+                </div>
               </div>
-            </div>
-          ) : (
-            <div className="message-list">
-              {active.messages.map(m => (
-<MessageArticle
-                  key={m.id}
-                  m={m}
-                  isCopied={copied === m.id}
-                  onCopy={copy}
-                  onEditUser={editAndResend}
-                  onRegenerate={regenerate}
-                  readOnly={activeArchived}
-                />
-              ))}
+            ) : (
+              <div className="message-list">
+                {active.messages.map(m => (
+                  <MessageArticle
+                    key={m.id}
+                    m={m}
+                    isCopied={copied === m.id}
+                    onCopy={copy}
+                    onEditUser={editAndResend}
+                    onRegenerate={regenerate}
+                    onContinue={continueResponse}
+                    isLastAssistant={m.id === lastAssistantId}
+                    readOnly={activeArchived}
+                  />
+                ))}
 
-              <div ref={bottomRef} />
-            </div>
+                <div ref={bottomRef} />
+              </div>
+            )}
+          </div>
+
+          {showScrollDown && (
+            <button
+              type="button"
+              className="scroll-bottom-button"
+              aria-label="Scroll to latest message"
+              title="Jump to bottom"
+              onClick={() => scrollToBottom("smooth")}
+            >
+              <ArrowDown size={16} />
+              <span>{busy ? "Latest" : "Bottom"}</span>
+            </button>
           )}
         </div>
 
         <div className="composer-zone">
           {notice && (
-            <div className="notice">
+            <div className="notice" role="alert">
               <span>{notice}</span>
-              <button onClick={() => setNotice("")}>
+              <button
+                type="button"
+                aria-label="Dismiss notice"
+                onClick={() => setNotice("")}
+              >
                 <X size={14} />
               </button>
             </div>
           )}
 
-          <div className="composer">
+          <div className={`composer ${overCharLimit ? "is-over-limit" : ""}`}>
             <textarea
+              id="message-composer"
               ref={textareaRef}
               value={input}
               onFocus={() => setInputFocused(true)}
@@ -3336,9 +4042,17 @@ export default function Home() {
                 // Never send mid-IME-composition (Enter there confirms
                 // a candidate, it must not submit the message).
                 if (e.nativeEvent.isComposing) return;
-                if (e.key === "Enter" && !e.shiftKey) {
+                if (sendOnEnter) {
+                  if (e.key === "Enter" && !e.shiftKey) {
+                    e.preventDefault();
+                    if (!overCharLimit) void send();
+                  }
+                } else if (
+                  e.key === "Enter" &&
+                  (e.metaKey || e.ctrlKey)
+                ) {
                   e.preventDefault();
-                  send();
+                  if (!overCharLimit) void send();
                 }
               }}
               placeholder={
@@ -3351,6 +4065,7 @@ export default function Home() {
                   ? "Archived conversation is read-only"
                   : "Message ShankarGPT"
               }
+              aria-invalid={overCharLimit}
               disabled={activeArchived}
               rows={1}
             />
@@ -3359,33 +4074,51 @@ export default function Home() {
               <div className="composer-hint">
                 {activeArchived ? (
                   "Archived conversations are read-only"
+                ) : sendOnEnter ? (
+                  <>
+                    <span>↵</span> send
+                    <span>⇧ ↵</span> new line
+                  </>
                 ) : (
                   <>
-                    <span>↵</span> to send
-                    <span>⇧ ↵</span> for new line
+                    <span>⌘/Ctrl ↵</span> send
+                    <span>↵</span> new line
                   </>
                 )}
               </div>
 
               <div className="composer-controls">
+                {showCharCounter && (
+                  <span
+                    className={`char-counter ${overCharLimit ? "over" : ""}`}
+                    aria-live="polite"
+                  >
+                    {inputLength.toLocaleString()} / {MAX_MESSAGE_CHARS.toLocaleString()}
+                  </span>
+                )}
+
                 <span className="composer-model">
                   {MODEL_OPTIONS.find(option => option.value === model)?.label}
                 </span>
 
                 {busy ? (
                   <button
+                    type="button"
                     className="send-button stop-button"
                     onClick={stop}
                     aria-label="Stop generation"
+                    title="Stop generation"
                   >
                     <Square size={14} fill="currentColor" />
                   </button>
                 ) : (
                   <button
+                    type="button"
                     className="send-button"
-                    disabled={activeArchived || !input.trim()}
-                    onClick={() => send()}
+                    disabled={activeArchived || !input.trim() || overCharLimit}
+                    onClick={() => void send()}
                     aria-label="Send message"
+                    title="Send message"
                   >
                     <ArrowUp size={18} />
                   </button>
@@ -3400,7 +4133,7 @@ export default function Home() {
             responses.
           </p>
         </div>
-      </section>
+      </main>
 
       {settingsOpen && (
         <div
@@ -3415,221 +4148,392 @@ export default function Home() {
             className="settings-modal"
             role="dialog"
             aria-modal="true"
-            aria-label="Settings"
+            aria-labelledby="settings-dialog-title"
+            onKeyDown={trapConfirmFocus}
           >
             <div className="settings-head">
               <div>
                 <span className="section-label">PREFERENCES</span>
-                <h2>Settings</h2>
+                <h2 id="settings-dialog-title">Settings</h2>
               </div>
 
               <button
+                type="button"
                 className="icon-button"
+                aria-label="Close settings"
                 onClick={() => setSettingsOpen(false)}
               >
                 <X size={18} />
               </button>
             </div>
 
-            <div className="settings-section">
-              <h3>Appearance</h3>
-
-              <div className="setting-row">
-                <div>
-                  <strong>Theme</strong>
-                  <small>Choose your workspace appearance.</small>
-                </div>
-
-                <div className="segmented" role="group" aria-label="Theme">
-                  <button
-                    type="button"
-                    className={theme === "dark" ? "active" : ""}
-                    aria-pressed={theme === "dark"}
-                    onClick={() => setTheme("dark")}
-                  >
-                    <Moon size={13} /> Dark
-                  </button>
-                  <button
-                    type="button"
-                    className={theme === "light" ? "active" : ""}
-                    aria-pressed={theme === "light"}
-                    onClick={() => setTheme("light")}
-                  >
-                    <Sun size={13} /> Light
-                  </button>
-                </div>
-              </div>
+            <div className="settings-tabs" role="tablist" aria-label="Settings sections">
+              {(
+                [
+                  { id: "appearance", label: "General", Icon: SlidersHorizontal },
+                  { id: "ai", label: "AI preferences", Icon: Sparkles },
+                  { id: "data", label: "Data & history", Icon: Download },
+                  { id: "privacy", label: "Privacy", Icon: Shield },
+                ] as const
+              ).map(({ id, label, Icon }) => (
+                <button
+                  key={id}
+                  type="button"
+                  role="tab"
+                  aria-selected={settingsTab === id}
+                  className={`settings-tab ${settingsTab === id ? "active" : ""}`}
+                  onClick={() => setSettingsTab(id)}
+                >
+                  <Icon size={13} aria-hidden="true" />
+                  <span>{label}</span>
+                </button>
+              ))}
             </div>
 
-            <div className="settings-section">
-              <h3>AI preferences</h3>
+            {settingsTab === "appearance" && (
+              <div className="settings-section settings-tab-panel" role="tabpanel">
+                <h3>Appearance & composer</h3>
 
-              <div
-                className="mode-list"
-                role="radiogroup"
-                aria-label="Response mode"
-                onKeyDown={e => {
-                  if (e.key !== "ArrowDown" && e.key !== "ArrowUp") return;
-                  e.preventDefault();
-                  const index = MODEL_OPTIONS.findIndex(
-                    option => option.value === model
-                  );
-                  const step = e.key === "ArrowDown" ? 1 : -1;
-                  const next =
-                    MODEL_OPTIONS[
-                      (index + step + MODEL_OPTIONS.length) %
-                        MODEL_OPTIONS.length
-                    ];
-                  setModel(next.value);
-                  localStorage.setItem("koppugpt-model", next.value);
-                }}
-              >
-                {MODEL_OPTIONS.map(option => (
+                <div className="setting-row">
+                  <div>
+                    <strong>Theme</strong>
+                    <small>Choose dark, light, or follow your device.</small>
+                  </div>
+
+                  <div className="segmented" role="group" aria-label="Theme">
+                    <button
+                      type="button"
+                      className={themePref === "dark" ? "active" : ""}
+                      aria-pressed={themePref === "dark"}
+                      onClick={() => setThemePref("dark")}
+                    >
+                      <Moon size={13} /> Dark
+                    </button>
+                    <button
+                      type="button"
+                      className={themePref === "light" ? "active" : ""}
+                      aria-pressed={themePref === "light"}
+                      onClick={() => setThemePref("light")}
+                    >
+                      <Sun size={13} /> Light
+                    </button>
+                    <button
+                      type="button"
+                      className={themePref === "system" ? "active" : ""}
+                      aria-pressed={themePref === "system"}
+                      onClick={() => setThemePref("system")}
+                    >
+                      <Monitor size={13} /> System
+                    </button>
+                  </div>
+                </div>
+
+                <div className="setting-row service-row">
+                  <div>
+                    <strong>Send message with Enter</strong>
+                    <small>
+                      When off, press Ctrl/⌘ + Enter to send and Enter for a new line.
+                    </small>
+                  </div>
+
                   <button
-                    key={option.value}
                     type="button"
-                    role="radio"
-                    aria-checked={model === option.value}
-                    className={`mode-option ${
-                      model === option.value ? "active" : ""
-                    }`}
+                    role="switch"
+                    aria-checked={sendOnEnter}
+                    className={`toggle-switch ${sendOnEnter ? "on" : ""}`}
                     onClick={() => {
-                      setModel(option.value);
-                      localStorage.setItem("koppugpt-model", option.value);
+                      const next = !sendOnEnter;
+                      setSendOnEnter(next);
+                      localStorage.setItem(SEND_ON_ENTER_KEY, String(next));
                     }}
                   >
-                    <span className="mode-option-copy">
-                      <strong>{option.label}</strong>
-                      <small>{option.description}</small>
-                    </span>
-                    <span className="mode-option-check" aria-hidden="true">
-                      {model === option.value && <Check size={14} />}
-                    </span>
+                    <span className="toggle-thumb" />
                   </button>
-                ))}
-              </div>
+                </div>
 
-              <div className="setting-row service-row">
-                <div>
-                  <strong>Service status</strong>
-                  <small>
+                <div className="setting-row service-row">
+                  <div>
+                    <strong>Keyboard shortcuts</strong>
+                    <small>Navigate quickly without leaving the keyboard.</small>
+                  </div>
+                  <div className="shortcut-list">
+                    <span><kbd>⌘/Ctrl K</kbd> New chat</span>
+                    <span><kbd>/</kbd> Search</span>
+                    <span><kbd>Esc</kbd> Close menu</span>
+                  </div>
+                </div>
+              </div>
+            )}
+
+            {settingsTab === "ai" && (
+              <div className="settings-section settings-tab-panel" role="tabpanel">
+                <h3>AI preferences</h3>
+
+                <div
+                  className="mode-list"
+                  role="radiogroup"
+                  aria-label="Response mode"
+                  onKeyDown={e => {
+                    if (e.key !== "ArrowDown" && e.key !== "ArrowUp") return;
+                    e.preventDefault();
+                    const index = MODEL_OPTIONS.findIndex(
+                      option => option.value === model
+                    );
+                    const step = e.key === "ArrowDown" ? 1 : -1;
+                    const next =
+                      MODEL_OPTIONS[
+                        (index + step + MODEL_OPTIONS.length) %
+                          MODEL_OPTIONS.length
+                      ];
+                    selectMode(next.value);
+                  }}
+                >
+                  {MODEL_OPTIONS.map(option => (
+                    <button
+                      key={option.value}
+                      type="button"
+                      role="radio"
+                      aria-checked={model === option.value}
+                      className={`mode-option ${
+                        model === option.value ? "active" : ""
+                      }`}
+                      onClick={() => selectMode(option.value)}
+                    >
+                      <span className="mode-option-copy">
+                        <strong>{option.label}</strong>
+                        <small>{option.description}</small>
+                      </span>
+                      <span className="mode-option-check" aria-hidden="true">
+                        {model === option.value && <Check size={14} />}
+                      </span>
+                    </button>
+                  ))}
+                </div>
+
+                <div className="setting-row service-row">
+                  <div>
+                    <strong>Service status</strong>
+                    <small>
+                      {apiConfigured === null
+                        ? "Checking the AI service…"
+                        : apiConfigured
+                          ? "The AI service is ready to respond."
+                          : "The AI service is temporarily unavailable."}
+                    </small>
+                  </div>
+
+                  <span
+                    className={`status-pill ${
+                      apiConfigured === null
+                        ? "pending"
+                        : apiConfigured
+                          ? "ready"
+                          : "not-ready"
+                    }`}
+                  >
                     {apiConfigured === null
-                      ? "Checking the AI service…"
+                      ? "Checking"
                       : apiConfigured
-                        ? "The AI service is ready to respond."
-                        : "The AI service is temporarily unavailable."}
-                  </small>
+                        ? "Ready"
+                        : "Unavailable"}
+                  </span>
                 </div>
 
-                <span
-                  className={`status-pill ${
-                    apiConfigured === null
-                      ? "pending"
-                      : apiConfigured
-                        ? "ready"
-                        : "not-ready"
-                  }`}
-                >
-                  {apiConfigured === null
-                    ? "Checking"
-                    : apiConfigured
-                      ? "Ready"
-                      : "Unavailable"}
-                </span>
+                <p className="settings-help">
+                  ShankarGPT connects to an external AI service to generate
+                  responses. No account is required, and the service key stays on
+                  the server.
+                </p>
               </div>
+            )}
 
-              <p className="settings-help">
-                ShankarGPT connects to an external AI service to generate
-                responses. No account is required, and the service key stays on
-                the server.
-              </p>
-            </div>
+            {settingsTab === "data" && (
+              <div className="settings-section settings-tab-panel" role="tabpanel">
+                <h3>Local storage overview</h3>
+                {storageStats && (
+                  <div className="stats-grid" aria-label="Storage statistics">
+                    <div className="stat-card">
+                      <strong>{storageStats.active}</strong>
+                      <span>Active chats</span>
+                    </div>
+                    <div className="stat-card">
+                      <strong>{storageStats.archived}</strong>
+                      <span>Archived</span>
+                    </div>
+                    <div className="stat-card">
+                      <strong>{storageStats.folders}</strong>
+                      <span>Folders</span>
+                    </div>
+                    <div className="stat-card">
+                      <strong>{storageStats.messages}</strong>
+                      <span>Messages</span>
+                    </div>
+                  </div>
+                )}
+                {storageStats && (
+                  <p className="settings-help stats-foot">
+                    Approximate backup size: <strong>{formatBytes(storageStats.approxBytes)}</strong>
+                  </p>
+                )}
 
-            <div className="settings-section">
-              <h3>Your data</h3>
+                <h3 className="settings-subhead">Backup & restore</h3>
 
-              <div className="setting-row">
-                <div>
-                  <strong>Export conversations</strong>
-                  <small>Download a versioned JSON backup.</small>
+                <div className="setting-row">
+                  <div>
+                    <strong>Export all conversations</strong>
+                    <small>Download a versioned JSON backup of chats and folders.</small>
+                  </div>
+
+                  <button
+                    type="button"
+                    className="setting-action action-with-icon"
+                    onClick={exportData}
+                  >
+                    <Download size={13} /> Export
+                  </button>
                 </div>
 
-                <button
-                  className="setting-action"
-                  onClick={exportData}
-                >
-                  Export
-                </button>
+                <div className="setting-row">
+                  <div>
+                    <strong>Import conversations</strong>
+                    <small>Validate and restore a ShankarGPT version 1 backup.</small>
+                  </div>
+
+                  <label className="setting-action file-label action-with-icon">
+                    <Upload size={13} /> Import
+                    <input
+                      ref={importInputRef}
+                      type="file"
+                      accept="application/json"
+                      onChange={e => void importData(e.target.files?.[0])}
+                    />
+                  </label>
+                </div>
+
+                <p className="settings-help">
+                  Conversations live in this browser (IndexedDB). They are not
+                  uploaded to a separate conversation database. Importing a backup
+                  replaces existing local data after you confirm.
+                </p>
+
+                <div className="danger-zone-box">
+                  <div>
+                    <strong>Clear all local data</strong>
+                    <small>Permanently remove all chats and folders from this browser.</small>
+                  </div>
+                  <button
+                    type="button"
+                    className="danger-button"
+                    onClick={() => setConfirmDelete("all")}
+                  >
+                    <Trash2 size={14} />
+                    Clear all data
+                  </button>
+                </div>
               </div>
+            )}
 
-              <div className="setting-row">
-                <div>
-                  <strong>Import conversations</strong>
-                  <small>Restore a ShankarGPT JSON backup.</small>
-                </div>
+            {settingsTab === "privacy" && (
+              <div className="settings-section settings-tab-panel" role="tabpanel">
+                <h3>Privacy</h3>
 
-                <label className="setting-action file-label">
-                  Import
-                  <input
-                    type="file"
-                    accept="application/json"
-                    onChange={e => importData(e.target.files?.[0])}
-                  />
-                </label>
-              </div>
+                <div className="privacy-list">
+                  <div className="privacy-item">
+                    <strong>Your conversations</strong>
+                    <small>
+                      Stored only in this browser. No account, and no separate
+                      conversation database. Clearing browser site data deletes
+                      your saved history.
+                    </small>
+                  </div>
 
-              <p className="settings-help">
-                Conversations live in this browser (IndexedDB). They are not
-                uploaded to a separate conversation database. Export a backup
-                before clearing browser data — removal is permanent.
-              </p>
-            </div>
+                  <div className="privacy-item">
+                    <strong>Generating responses</strong>
+                    <small>
+                      Your messages and recent conversation context are sent to a
+                      third-party AI service for processing. Avoid sharing
+                      sensitive personal data or credentials.
+                    </small>
+                  </div>
 
-            <div className="settings-section">
-              <h3>Privacy</h3>
+                  <div className="privacy-item">
+                    <strong>Service credentials</strong>
+                    <small>
+                      The AI service key is stored server-side and is never sent
+                      to your browser.
+                    </small>
+                  </div>
 
-              <div className="privacy-list">
-                <div className="privacy-item">
-                  <strong>Your conversations</strong>
-                  <small>
-                    Stored only in this browser. No account, and no separate
-                    conversation database.
-                  </small>
-                </div>
-
-                <div className="privacy-item">
-                  <strong>Generating responses</strong>
-                  <small>
-                    Your messages and recent conversation context are sent to a
-                    third-party AI service for processing. Avoid sharing
-                    sensitive personal data or credentials.
-                  </small>
-                </div>
-
-                <div className="privacy-item">
-                  <strong>Service credentials</strong>
-                  <small>
-                    The AI service key is stored server-side and is never sent
-                    to your browser.
-                  </small>
+                  <div className="privacy-item">
+                    <strong>Current capabilities</strong>
+                    <small>
+                      Text-based AI conversations with local history, folders,
+                      archive, search, and JSON/Markdown exports. Image uploads,
+                      document parsing, web search, and speech are not enabled.
+                    </small>
+                  </div>
                 </div>
               </div>
-            </div>
-
-            <div className="settings-section danger-section">
-              <h3>Danger zone</h3>
-
-              <button
-                className="danger-button"
-                onClick={() => setConfirmDelete("all")}
-              >
-                <Trash2 size={14} />
-                Clear all local data
-              </button>
-            </div>
+            )}
 
             <div className="settings-footer">
               ShankarGPT · Created by Shankar Vangaveti · Think beyond answers.
+            </div>
+          </section>
+        </div>
+      )}
+
+      {pendingImport && (
+        <div
+          className="modal-backdrop confirm-backdrop"
+          onMouseDown={e => {
+            if (e.target === e.currentTarget) cancelPendingImport();
+          }}
+        >
+          <section
+            className="confirm-modal"
+            role="alertdialog"
+            aria-modal="true"
+            aria-labelledby="confirm-import-title"
+            aria-describedby="confirm-import-desc"
+            aria-busy={importBusy}
+            onKeyDown={trapConfirmFocus}
+          >
+            <div className="confirm-icon folder-dialog-icon" aria-hidden="true">
+              <Upload size={19} />
+            </div>
+            <h2 id="confirm-import-title">Replace local data with backup?</h2>
+            <p id="confirm-import-desc">
+              <strong>{pendingImport.fileName}</strong> contains{" "}
+              <strong>{pendingImport.conversations}</strong> conversation
+              {pendingImport.conversations === 1 ? "" : "s"},{" "}
+              <strong>{pendingImport.messages}</strong> message
+              {pendingImport.messages === 1 ? "" : "s"}, and{" "}
+              <strong>{pendingImport.folders}</strong> folder
+              {pendingImport.folders === 1 ? "" : "s"}. Importing will
+              atomically replace your current {conversations.length} local
+              conversation{conversations.length === 1 ? "" : "s"} and{" "}
+              {folders.length} folder{folders.length === 1 ? "" : "s"}.
+            </p>
+            <div className="confirm-actions">
+              <button
+                type="button"
+                className="setting-action confirm-cancel"
+                autoFocus
+                disabled={importBusy}
+                onClick={cancelPendingImport}
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                className="folder-save-button"
+                disabled={importBusy}
+                onClick={() => void executeImport(pendingImport.rawData)}
+              >
+                <Upload size={14} />
+                {importBusy ? "Importing…" : "Replace & import"}
+              </button>
             </div>
           </section>
         </div>
@@ -4059,6 +4963,6 @@ export default function Home() {
           <Check size={14} /> {toast}
         </div>
       )}
-    </main>
+    </div>
   );
 }

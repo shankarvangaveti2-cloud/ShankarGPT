@@ -1175,3 +1175,157 @@ test("bulk IndexedDB batches save and delete complete records", async () => {
   assert.deepEqual(stored.map(conversation => conversation.id), ["b"]);
   assert.equal(stored[0].messages[0].content, "message b");
 });
+
+const historyMod = await import("../lib/history.ts");
+const validationMod = await import("../lib/security/validation.ts");
+const searchMod = await import("../lib/search.ts");
+const exportMod = await import("../lib/export.ts");
+
+test("history limits stay in lockstep with backend validation limits", () => {
+  assert.equal(historyMod.HISTORY_MAX_MESSAGES, validationMod.MAX_MESSAGES_PER_REQUEST);
+  assert.equal(historyMod.HISTORY_MAX_MESSAGE_CHARS, validationMod.MAX_MESSAGE_CHARS);
+  assert.equal(historyMod.HISTORY_MAX_TOTAL_CHARS, validationMod.MAX_TOTAL_INPUT_CHARS);
+});
+
+test("buildApiHistory enforces 40-message cap and collapses adjacent roles", () => {
+  // 50 short alternating messages must never exceed MAX_MESSAGES_PER_REQUEST (40).
+  const many = Array.from({ length: 50 }, (_, i) => ({
+    role: i % 2 === 0 ? "user" : "assistant",
+    content: `msg-${i}`,
+  }));
+  const trimmed = historyMod.buildApiHistory(many);
+  assert.ok(trimmed.length <= 40, `expected <=40, got ${trimmed.length}`);
+  assert.equal(trimmed[0].role, "user");
+  assert.equal(trimmed.at(-1).content, "msg-49");
+
+  // Consecutive same-role turns collapse cleanly instead of breaking alternating endpoints.
+  const adjacent = historyMod.buildApiHistory([
+    { role: "user", content: "first" },
+    { role: "assistant", content: "   " },
+    { role: "user", content: "second" },
+    { role: "assistant", content: "reply" },
+  ]);
+  assert.equal(adjacent.length, 2);
+  assert.equal(adjacent[0].role, "user");
+  assert.ok(adjacent[0].content.includes("first") && adjacent[0].content.includes("second"));
+  assert.equal(adjacent[1].role, "assistant");
+
+  // Oversized single legacy message is clamped to server limit.
+  const giant = historyMod.buildApiHistory([
+    { role: "user", content: "x".repeat(45_000) },
+  ]);
+  assert.equal(giant.length, 1);
+  assert.ok(giant[0].content.length <= 30_000);
+  assert.ok(giant[0].content.includes("truncated"));
+});
+
+test("buildApiHistory respects total char budget and keeps opening exchange when it fits", () => {
+  const messages = [
+    { role: "user", content: "opening question" },
+    { role: "assistant", content: "opening answer" },
+    { role: "user", content: "a".repeat(25_000) },
+    { role: "assistant", content: "b".repeat(25_000) },
+    { role: "user", content: "c".repeat(12_000) },
+  ];
+  const built = historyMod.buildApiHistory(messages, {
+    tokenBudget: 16_000,
+    maxMessages: 40,
+    maxTotalChars: 120_000,
+  });
+  const totalChars = built.reduce((sum, m) => sum + m.content.length, 0);
+  assert.ok(totalChars <= 120_000);
+  assert.equal(built[0].role, "user");
+  assert.equal(built.at(-1).content, "c".repeat(12_000));
+});
+
+test("search filtering, highlight splitting, and snippet extraction work accurately", () => {
+  const convs = [
+    {
+      id: "c1",
+      title: "Learning React Hooks",
+      pinned: true,
+      createdAt: 1,
+      updatedAt: 2,
+      messages: [
+        { id: "m1", role: "user", content: "How does useEffect cleanup work?", createdAt: 1 },
+        { id: "m2", role: "assistant", content: "Return a function from useEffect to cancel timers.", createdAt: 2 },
+      ],
+    },
+    {
+      id: "c2",
+      title: "Cooking Pasta",
+      pinned: false,
+      createdAt: 3,
+      updatedAt: 4,
+      messages: [
+        { id: "m3", role: "user", content: "Best tomato sauce recipe", createdAt: 3 },
+        { id: "m4", role: "assistant", content: "Simmer fresh tomatoes with garlic and basil.", createdAt: 4 },
+      ],
+    },
+  ];
+
+  assert.deepEqual(
+    searchMod.filterBySearchAndScope(convs, "", { quickFilter: "pinned" }).map(c => c.id),
+    ["c1"]
+  );
+  assert.deepEqual(
+    searchMod.filterBySearchAndScope(convs, "timers", { scope: "user" }),
+    []
+  );
+  assert.deepEqual(
+    searchMod.filterBySearchAndScope(convs, "timers", { scope: "assistant" }).map(c => c.id),
+    ["c1"]
+  );
+
+  const parts = searchMod.splitHighlightParts("Learning React Hooks", "react");
+  assert.deepEqual(parts, [
+    { text: "Learning ", matched: false },
+    { text: "React", matched: true },
+    { text: " Hooks", matched: false },
+  ]);
+
+  const snippet = searchMod.findMatchSnippet(convs[0], "cleanup", "user");
+  assert.ok(snippet);
+  assert.equal(snippet.role, "user");
+  assert.equal(snippet.match, "cleanup");
+});
+
+test("export helpers generate clean Markdown, filenames, byte labels, and storage stats", () => {
+  const conv = {
+    id: "e1",
+    title: "My API Design: v2!",
+    pinned: true,
+    createdAt: Date.UTC(2026, 0, 1),
+    updatedAt: Date.UTC(2026, 0, 2),
+    messages: [
+      { id: "u1", role: "user", content: "Outline REST endpoints", createdAt: 1 },
+      { id: "a1", role: "assistant", content: "Use GET and POST.", createdAt: 2 },
+    ],
+  };
+  const md = exportMod.conversationToMarkdown(conv);
+  assert.ok(md.includes("# My API Design: v2!"));
+  assert.ok(md.includes("### You"));
+  assert.ok(md.includes("### ShankarGPT"));
+  assert.ok(md.includes("Use GET and POST."));
+  assert.equal(exportMod.slugifyFilename(conv.title), "my-api-design-v2");
+  assert.equal(exportMod.formatBytes(512), "512 B");
+  assert.equal(exportMod.formatBytes(2048), "2.0 KB");
+
+  const stats = exportMod.computeStorageStats([conv], [{ id: "f1", name: "Work", createdAt: 1 }]);
+  assert.equal(stats.active, 1);
+  assert.equal(stats.archived, 0);
+  assert.equal(stats.pinned, 1);
+  assert.equal(stats.folders, 1);
+  assert.equal(stats.messages, 2);
+  assert.ok(stats.approxBytes > 0);
+});
+
+test("memory rate limiter preserves active buckets when expired entries exist", async () => {
+  const limiter = createMemoryRateLimiter({ limit: 1, windowMs: 30 });
+  assert.equal(limiter.check("active-key").success, true);
+  assert.equal(limiter.check("active-key").success, false);
+  await new Promise(resolve => setTimeout(resolve, 45));
+  // After expiry the window resets cleanly.
+  assert.equal(limiter.check("active-key").success, true);
+});
+
