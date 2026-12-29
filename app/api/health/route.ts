@@ -13,7 +13,7 @@ export async function GET() {
   return NextResponse.json({
     ok: true,
     provider: "NVIDIA",
-    configured: Boolean(process.env.NVIDIA_API_KEY),
+    configured: Boolean(process.env.NVIDIA_API_KEY?.trim()),
     modes: ["auto", ...Object.keys(AVAILABLE_MODELS)],
     models: Object.entries(AVAILABLE_MODELS).map(([category, model]) => ({
       category,

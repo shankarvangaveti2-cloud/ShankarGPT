@@ -1801,22 +1801,25 @@ export default function Home() {
         setStreaming(conversationId, false);
 
         // Client-side timing summary (durations/counts only, never
-        // message content). Authoritative timing is logged server-side.
-        console.debug(
-          "[shankargpt timing]",
-          JSON.stringify({
-            selectedMode: modelRef.current,
-            resolvedModelId: responseModelId,
-            reportedModelId: responseReportedModelId,
-            requestedMode: responseRequestedMode,
-            category: responseCategory,
-            autoRouted: responseAutoRouted,
-            fallbackUsed: responseFallbackUsed,
-            firstVisibleMs,
-            totalMs: Math.round(performance.now() - sendStartedAt),
-            outputChars: answer.length
-          })
-        );
+        // message content). Only emitted outside production so internal
+        // model identifiers stay out of ordinary browser consoles.
+        if (process.env.NODE_ENV !== "production") {
+          console.debug(
+            "[shankargpt timing]",
+            JSON.stringify({
+              selectedMode: modelRef.current,
+              resolvedModelId: responseModelId,
+              reportedModelId: responseReportedModelId,
+              requestedMode: responseRequestedMode,
+              category: responseCategory,
+              autoRouted: responseAutoRouted,
+              fallbackUsed: responseFallbackUsed,
+              firstVisibleMs,
+              totalMs: Math.round(performance.now() - sendStartedAt),
+              outputChars: answer.length
+            })
+          );
+        }
       }
     }
   };
