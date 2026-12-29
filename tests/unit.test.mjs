@@ -20,6 +20,8 @@ const { createMemoryRateLimiter } = await import(
   "../lib/security/rate-limit.ts"
 );
 const storage = await import("../lib/storage.ts");
+const titles = await import("../lib/titles.ts");
+const editing = await import("../lib/conversationEditing.ts");
 
 test("all four categories resolve to their exact NVIDIA model IDs", () => {
   assert.equal(resolveModel("reasoning")?.id, "moonshotai/kimi-k3.1-pro");
@@ -966,4 +968,127 @@ test("archive and restore persist without changing messages, metadata, or folder
   assert.equal(rearchived.archived, true);
   assert.equal(rearchived.folderId, "f1");
   assert.deepEqual(rearchived.messages, restored.messages);
+});
+
+test("automatic titles are descriptive and match common intent patterns", () => {
+  assert.equal(
+    titles.generateConversationTitle("Explain pointers in C with simple examples."),
+    "Understanding C Pointers"
+  );
+  assert.equal(
+    titles.generateConversationTitle("Help me debug this React application."),
+    "Debugging React Application"
+  );
+  assert.equal(
+    titles.generateConversationTitle("What is the difference between AI and machine learning?"),
+    "AI vs Machine Learning"
+  );
+  assert.equal(titles.generateConversationTitle("Compare React and Vue"), "React vs Vue");
+  assert.equal(titles.generateConversationTitle("What is React?"), "Understanding React");
+  assert.equal(titles.generateConversationTitle("  Hello   "), "Greeting");
+  assert.notEqual(titles.generateConversationTitle("Conversation"), "Conversation");
+  assert.equal(titles.generateConversationTitle("New Chat"), "Getting Started");
+  assert.equal(titles.generateConversationTitle("help"), "Assistance Request");
+  assert.equal(titles.generateConversationTitle("what?"), "Question");
+  assert.equal(titles.normalizeConversationTitle("  My   title\n"), "My title");
+});
+
+test("automatic titles handle long, code, and multilingual messages safely", () => {
+  assert.equal(
+    titles.generateConversationTitle("```python\ndef hello():\n    print('hello')\n```"),
+    "Python Code"
+  );
+  assert.equal(
+    titles.generateConversationTitle("const answer = 42; console.log(answer);"),
+    "JavaScript Code"
+  );
+  const multilingual = titles.generateConversationTitle("解释一下 React 的使用方法");
+  assert.ok(multilingual.includes("React"));
+  assert.ok(!multilingual.includes("�"));
+  assert.ok(multilingual.length <= titles.MAX_AUTO_TITLE_LENGTH);
+
+  const longMessage = `Write a detailed explanation about ${"internationalization ".repeat(20)}`;
+  const longTitle = titles.generateConversationTitle(longMessage);
+  assert.ok(longTitle.length <= titles.MAX_AUTO_TITLE_LENGTH);
+  assert.ok(!longTitle.endsWith("…"));
+  const openingLongTitle = titles.generateConversationTitle(
+    `This is a very long message with many words ${"and more details ".repeat(20)}`
+  );
+  assert.ok(openingLongTitle.startsWith("This Is"), "long titles preserve their opening phrase");
+  assert.equal(titles.truncateAtWordBoundary("one two three four", 11), "one two");
+});
+
+test("message edits preserve IDs and mark later responses for explicit regeneration", () => {
+  const messages = [
+    { id: "u1", role: "user", content: "first", createdAt: 1 },
+    { id: "a1", role: "assistant", content: "old answer", createdAt: 2 },
+    { id: "u2", role: "user", content: "next", createdAt: 3 },
+    { id: "a2", role: "assistant", content: "later answer", createdAt: 4 },
+  ];
+  const editedContent = "updated first\n```js\nconst x = 1;\n```";
+  const result = editing.editUserMessage(messages, "u1", editedContent);
+
+  assert.equal(result.edited, true);
+  assert.equal(result.staleResponses, 2);
+  assert.equal(result.messages[0].id, "u1");
+  assert.equal(result.messages[0].createdAt, 1);
+  assert.equal(result.messages[0].content, editedContent);
+  assert.equal(result.messages[1].needsRegeneration, true);
+  assert.equal(result.messages[2].needsRegeneration, undefined);
+  assert.equal(result.messages[3].needsRegeneration, true);
+  assert.deepEqual(
+    editing.withoutStaleResponses(result.messages),
+    result.messages.slice(0, 1)
+  );
+
+  const unchanged = editing.editUserMessage(result.messages, "u1", editedContent);
+  assert.equal(unchanged.edited, true);
+  assert.equal(unchanged.staleResponses, 0);
+  assert.deepEqual(unchanged.messages, result.messages);
+});
+
+test("title provenance and regeneration markers survive IndexedDB round trips", async () => {
+  const conversation = {
+    id: "manual-title",
+    title: "My custom title",
+    titleSource: "manual",
+    createdAt: 1,
+    updatedAt: 2,
+    pinned: true,
+    archived: true,
+    folderId: "f1",
+    messages: [
+      { id: "u1", role: "user", content: "first", createdAt: 1 },
+      { id: "a1", role: "assistant", content: "old", createdAt: 2, needsRegeneration: true },
+    ],
+  };
+  await storage.replaceDatabase({
+    version: 1,
+    conversations: [conversation],
+    folders: [{ id: "f1", name: "Work", createdAt: 1 }],
+  });
+
+  const [stored] = await storage.getConversations();
+  assert.equal(stored.title, "My custom title");
+  assert.equal(stored.titleSource, "manual");
+  assert.equal(stored.messages[1].needsRegeneration, true);
+  assert.equal(stored.pinned, true);
+  assert.equal(stored.archived, true);
+  assert.equal(stored.folderId, "f1");
+
+  await storage.saveConversation({ ...stored, title: "Renamed manually", titleSource: "manual" });
+  const [renamed] = await storage.getConversations();
+  assert.equal(renamed.title, "Renamed manually");
+  assert.equal(renamed.titleSource, "manual");
+  assert.equal(renamed.messages[0].id, "u1");
+  assert.equal(renamed.messages[1].id, "a1");
+
+  await assert.rejects(
+    storage.replaceDatabase({
+      version: 1,
+      conversations: [{ ...conversation, titleSource: "invalid" }],
+      folders: [],
+    }),
+    /invalid_import/
+  );
 });

@@ -30,10 +30,14 @@ export type Message = {
   autoRouted?: boolean;
   fallbackUsed?: boolean;
   fallbackFromModelId?: string;
+  /** Marks a response which was based on an earlier, now-edited user message. */
+  needsRegeneration?: boolean;
 };
 export type Conversation = {
   id: string;
   title: string;
+  /** Manual titles are never replaced by automatic title generation. */
+  titleSource?: "auto" | "manual";
   messages: Message[];
   createdAt: number;
   updatedAt: number;
