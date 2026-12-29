@@ -1,12 +1,12 @@
 "use client";
 
-import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import type { KeyboardEvent as ReactKeyboardEvent, ReactNode } from "react";
 import {
   ArrowUp, BookOpen, Check, ChevronDown, ChevronLeft, Compass, Copy,
-  FolderPlus, Hammer, Menu, MessageSquarePlus, Moon, MoreHorizontal,
-  Pencil, Pin, PinOff, Plus, RotateCw, Search, Settings2, Sparkles, Square, Sun,
-  Trash2, X, Zap
+  Folder as FolderIcon, FolderInput, FolderOpen, FolderPlus, Hammer, Menu,
+  MessageSquarePlus, Moon, MoreHorizontal, Pencil, Pin, PinOff, Plus,
+  RotateCw, Search, Settings2, Sparkles, Square, Sun, Trash2, X, Zap
 } from "lucide-react";
 import PlasmaCore from "@/components/PlasmaCore";
 import type { PlasmaCoreState } from "@/components/PlasmaCore";
@@ -14,10 +14,12 @@ import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import type { Conversation, Message, Folder } from "@/types/chat";
 import {
-  deleteConversation, deleteFolder, getConversations,
-  getFolders, saveConversation, saveFolder,
-  replaceDatabase, clearDatabase
+  deleteConversation, deleteFolder, filterConversationsByFolder,
+  getConversations, getFolderNameError, getFolders,
+  normalizeFolderName, normalizeFolderReferences, saveConversation,
+  saveFolder, replaceDatabase, clearDatabase
 } from "@/lib/storage";
+import type { FolderView } from "@/lib/storage";
 
 // "auto" is the default for new users: the server routes each request
 // to a category deterministically (lib/ai/models.ts (Auto routing section)). A saved manual
@@ -31,6 +33,10 @@ const MODEL_OPTIONS = [
 ] as const;
 
 type ChatMode = (typeof MODEL_OPTIONS)[number]["value"];
+type FolderDialogState =
+  | { mode: "create" }
+  | { mode: "rename"; folder: Folder }
+  | null;
 
 const isChatMode = (value: string | null): value is ChatMode =>
   MODEL_OPTIONS.some(option => option.value === value);
@@ -275,8 +281,15 @@ export default function Home() {
   const [inputFocused, setInputFocused] = useState(false);
   const [apiConfigured, setApiConfigured] = useState<boolean | null>(null);
   const [copied, setCopied] = useState<string | null>(null);
-  const [folderName, setFolderName] = useState("");
-  const [showFolderInput, setShowFolderInput] = useState(false);
+  const [activeFolder, setActiveFolder] = useState<FolderView>("all");
+  const [folderDialog, setFolderDialog] = useState<FolderDialogState>(null);
+  const [folderDraft, setFolderDraft] = useState("");
+  const [folderError, setFolderError] = useState("");
+  const [folderSaving, setFolderSaving] = useState(false);
+  const [moveDialogId, setMoveDialogId] = useState<string | null>(null);
+  const [moveFolderId, setMoveFolderId] = useState("");
+  const [confirmFolderDelete, setConfirmFolderDelete] =
+    useState<Folder | null>(null);
   const [mobileMenu, setMobileMenu] = useState(false);
   // Conversation actions menu / inline rename / delete confirmation.
   const [openMenuId, setOpenMenuId] = useState<string | null>(null);
@@ -320,11 +333,19 @@ export default function Home() {
   const persistQueueRef = useRef(new Map<string, Promise<unknown>>());
   const menuTriggerRefs = useRef(new Map<string, HTMLButtonElement>());
   const confirmDeleteRef = useRef<Conversation | "all" | null>(null);
+  const confirmFolderDeleteRef = useRef<Folder | null>(null);
+  const folderDialogRef = useRef<FolderDialogState>(null);
+  const moveDialogRef = useRef<string | null>(null);
   const openMenuIdRef = useRef<string | null>(null);
   const renameCancelRef = useRef(false);
+  const folderDialogId = useId();
+  const folderSavingRef = useRef(false);
   const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const active = conversations.find(c => c.id === activeId) || null;
+  const movingConversation = moveDialogId
+    ? conversations.find(c => c.id === moveDialogId) ?? null
+    : null;
 
   // Plasma Core state, derived only from real events (never faked):
   // error notice/last failed response -> error; in-flight request with
@@ -352,19 +373,48 @@ export default function Home() {
     return "Good evening";
   }, []);
 
+  const folderCounts = useMemo(() => {
+    const folderIds = new Set(folders.map(folder => folder.id));
+    const byId = new Map<string, number>();
+    let all = 0;
+    let unfiled = 0;
+
+    for (const conversation of conversations) {
+      if (conversation.archived) continue;
+      all += 1;
+      if (conversation.folderId && folderIds.has(conversation.folderId)) {
+        byId.set(
+          conversation.folderId,
+          (byId.get(conversation.folderId) ?? 0) + 1
+        );
+      } else {
+        // Orphaned references are safely treated as unfiled. The refresh
+        // path also clears them in memory; this keeps the count correct
+        // during the interval between a load and that normalization.
+        unfiled += 1;
+      }
+    }
+
+    return { all, unfiled, byId };
+  }, [conversations, folders]);
+
+  const folderConversations = useMemo(
+    () => filterConversationsByFolder(conversations, folders, activeFolder),
+    [conversations, folders, activeFolder]
+  );
+
   const visible = useMemo(() => {
     const q = query.trim().toLowerCase();
     // Fast path (also the common case during streaming): with no query,
     // skip scanning message bodies entirely.
-    if (!q) return conversations.filter(c => !c.archived);
+    if (!q) return folderConversations;
 
-    return conversations.filter(
+    return folderConversations.filter(
       c =>
-        !c.archived &&
-        (c.title.toLowerCase().includes(q) ||
-          c.messages.some(m => m.content.toLowerCase().includes(q)))
+        c.title.toLowerCase().includes(q) ||
+        c.messages.some(m => m.content.toLowerCase().includes(q))
     );
-  }, [conversations, query]);
+  }, [folderConversations, query]);
 
   // Load conversations and folders.
   const refresh = useCallback(async () => {
@@ -373,7 +423,11 @@ export default function Home() {
       getFolders()
     ]);
 
-    setConversations([...cs].sort(compareConversations));
+    // Imports and older versions can contain a folder reference whose
+    // folder no longer exists. Never hide those conversations: show them
+    // as unfiled and let a later save persist the safe value.
+    const normalized = normalizeFolderReferences(cs, fs);
+    setConversations([...normalized].sort(compareConversations));
     setFolders(fs);
   }, []);
 
@@ -407,8 +461,37 @@ export default function Home() {
   }, [confirmDelete]);
 
   useEffect(() => {
+    confirmFolderDeleteRef.current = confirmFolderDelete;
+  }, [confirmFolderDelete]);
+
+  useEffect(() => {
+    folderDialogRef.current = folderDialog;
+  }, [folderDialog]);
+
+  useEffect(() => {
+    moveDialogRef.current = moveDialogId;
+  }, [moveDialogId]);
+
+  useEffect(() => {
     openMenuIdRef.current = openMenuId;
   }, [openMenuId]);
+
+  // A folder can be deleted in another tab. Fall back to the complete
+  // conversation list instead of leaving a permanent, empty filter.
+  useEffect(() => {
+    if (
+      typeof activeFolder === "object" &&
+      !folders.some(folder => folder.id === activeFolder.id)
+    ) {
+      setActiveFolder("all");
+    }
+  }, [activeFolder, folders]);
+
+  useEffect(() => {
+    if (moveFolderId && !folders.some(folder => folder.id === moveFolderId)) {
+      setMoveFolderId("");
+    }
+  }, [folders, moveFolderId]);
 
   // Close the conversation actions menu on any outside click.
   useEffect(() => {
@@ -492,6 +575,22 @@ export default function Home() {
           setConfirmDelete(null);
           return;
         }
+        if (confirmFolderDeleteRef.current) {
+          setConfirmFolderDelete(null);
+          return;
+        }
+        if (folderDialogRef.current) {
+          if (!folderSavingRef.current) {
+            setFolderDialog(null);
+            setFolderError("");
+            setFolderSaving(false);
+          }
+          return;
+        }
+        if (moveDialogRef.current) {
+          setMoveDialogId(null);
+          return;
+        }
         if (openMenuIdRef.current) {
           const id = openMenuIdRef.current;
           setOpenMenuId(null);
@@ -516,16 +615,30 @@ export default function Home() {
   // Save a conversation locally. Writes for the same conversation are
   // serialized through a per-conversation promise chain so a slower,
   // older write can never land after (and overwrite) a newer one.
-  const persist = async (next: Conversation) => {
+  const persist = async (
+    next: Conversation,
+    { updateView = true }: { updateView?: boolean } = {}
+  ): Promise<boolean> => {
     const previous =
       persistQueueRef.current.get(next.id) ?? Promise.resolve();
 
     const run = previous
       .catch(() => undefined)
       .then(async () => {
+        // A stream can finish while a folder move or folder deletion is
+        // in progress. Its folder relationship must come from the latest
+        // rendered state, not from an older snapshot captured at send.
+        const latest = conversationsRef.current.find(c => c.id === next.id);
+        const toSave =
+          latest && latest.folderId !== next.folderId
+            ? { ...next, folderId: latest.folderId }
+            : next;
+        let saved = true;
+
         try {
-          await saveConversation(next);
+          await saveConversation(toSave);
         } catch {
+          saved = false;
           // Storage full/blocked: keep the conversation in memory and
           // tell the user, instead of failing the send() that called
           // persist() (which would strand a "streaming" placeholder).
@@ -535,16 +648,25 @@ export default function Home() {
           );
         }
 
-        setConversations(prev =>
-          [next, ...prev.filter(c => c.id !== next.id)]
-            .sort(compareConversations)
-        );
+        if (updateView) {
+          setConversations(prev => {
+            const current = prev.find(c => c.id === next.id);
+            const view =
+              current && current.folderId !== toSave.folderId
+                ? { ...toSave, folderId: current.folderId }
+                : toSave;
+            return [view, ...prev.filter(c => c.id !== next.id)].sort(
+              compareConversations
+            );
+          });
+        }
+        return saved;
       });
 
     persistQueueRef.current.set(next.id, run);
 
     try {
-      await run;
+      return await run;
     } finally {
       if (persistQueueRef.current.get(next.id) === run) {
         persistQueueRef.current.delete(next.id);
@@ -604,19 +726,155 @@ export default function Home() {
     textareaRef.current?.focus();
   };
 
-  const startFolder = async () => {
-    if (!folderName.trim()) return;
+  const closeFolderDialog = () => {
+    if (folderSavingRef.current) return;
+    setFolderDialog(null);
+    setFolderDraft("");
+    setFolderError("");
+    setFolderSaving(false);
+  };
 
-    const folder = {
-      id: uid(),
-      name: folderName.trim().slice(0, 40),
-      createdAt: now()
-    };
+  const openCreateFolder = () => {
+    setFolderDraft("");
+    setFolderError("");
+    setFolderDialog({ mode: "create" });
+    setOpenMenuId(null);
+  };
 
-    await saveFolder(folder);
-    setFolders(p => [...p, folder]);
-    setFolderName("");
-    setShowFolderInput(false);
+  const openRenameFolder = (folder: Folder) => {
+    setFolderDraft(folder.name);
+    setFolderError("");
+    setFolderDialog({ mode: "rename", folder });
+    setOpenMenuId(null);
+  };
+
+  const submitFolder = async () => {
+    if (!folderDialog || folderSavingRef.current) return;
+    const editing =
+      folderDialog.mode === "rename" ? folderDialog.folder : null;
+    const error = getFolderNameError(
+      folderDraft,
+      folders,
+      editing?.id
+    );
+
+    if (error) {
+      setFolderError(
+        error === "empty"
+          ? "Enter a folder name."
+          : error === "too_long"
+            ? "Folder names must be 40 characters or fewer."
+            : "A folder with this name already exists."
+      );
+      return;
+    }
+
+    const name = normalizeFolderName(folderDraft);
+    folderSavingRef.current = true;
+    setFolderSaving(true);
+    try {
+      if (editing) {
+        const updated = { ...editing, name };
+        await saveFolder(updated);
+        setFolders(previous =>
+          previous.map(folder => (folder.id === updated.id ? updated : folder))
+        );
+        showToast("Folder renamed");
+      } else {
+        const folder: Folder = { id: uid(), name, createdAt: now() };
+        await saveFolder(folder);
+        setFolders(previous =>
+          [...previous, folder].sort((a, b) => a.createdAt - b.createdAt)
+        );
+        showToast("Folder created");
+      }
+    } catch {
+      setFolderError(
+        "The folder could not be saved on this device. Try again."
+      );
+      return;
+    } finally {
+      folderSavingRef.current = false;
+      setFolderSaving(false);
+    }
+    closeFolderDialog();
+  };
+
+  const selectFolder = (view: FolderView) => {
+    setActiveFolder(view);
+    setOpenMenuId(null);
+  };
+
+  // Keep the synchronous snapshot used by streaming saves in step with
+  // the immediate visual update. This is what prevents a late stream
+  // snapshot from restoring an old folder relationship.
+  const setConversationFolderInView = (
+    id: string,
+    folderId: string | null
+  ) => {
+    conversationsRef.current = conversationsRef.current.map(conversation =>
+      conversation.id === id ? { ...conversation, folderId } : conversation
+    );
+    setConversations(previous =>
+      previous.map(conversation =>
+        conversation.id === id ? { ...conversation, folderId } : conversation
+      )
+    );
+  };
+
+  const moveConversation = async (
+    conversation: Conversation,
+    folderId: string | null
+  ): Promise<boolean> => {
+    if (folderId && !folders.some(folder => folder.id === folderId)) {
+      setNotice("That folder no longer exists. Choose another destination.");
+      return false;
+    }
+
+    const latest =
+      conversationsRef.current.find(c => c.id === conversation.id) ??
+      conversation;
+    if (
+      latest.folderId === folderId ||
+      (!latest.folderId && folderId === null)
+    ) {
+      return true;
+    }
+
+    // Update the list before the asynchronous IndexedDB write so the
+    // destination/source counts and filtering respond immediately.
+    setConversationFolderInView(latest.id, folderId);
+    const saved = await persist(
+      { ...latest, folderId },
+      { updateView: false }
+    );
+    if (!saved) {
+      // Restore only the relationship; any messages streamed while the
+      // write was pending remain untouched.
+      setConversationFolderInView(latest.id, latest.folderId ?? null);
+      return false;
+    }
+
+    const destination = folderId
+      ? folders.find(folder => folder.id === folderId)
+      : null;
+    showToast(
+      destination
+        ? `Moved to ${destination.name}`
+        : "Removed from folder"
+    );
+    return true;
+  };
+
+  const openMoveDialog = (conversation: Conversation) => {
+    const currentFolder =
+      conversation.folderId &&
+      folders.some(folder => folder.id === conversation.folderId)
+        ? conversation.folderId
+        : "";
+    setMoveFolderId(currentFolder);
+    setMoveDialogId(conversation.id);
+    setOpenMenuId(null);
   };
 
   // Stop generation for the conversation on screen only; streams running
@@ -1276,12 +1534,112 @@ export default function Home() {
     }
   };
 
-  // Keep Tab focus inside the confirmation dialog.
+  const submitMove = async () => {
+    const conversation = conversationsRef.current.find(
+      c => c.id === moveDialogId
+    );
+    if (!conversation) {
+      setMoveDialogId(null);
+      return;
+    }
+    const saved = await moveConversation(conversation, moveFolderId || null);
+    if (saved) setMoveDialogId(null);
+  };
+
+  const confirmFolderDeletion = async () => {
+    const folder = confirmFolderDelete ?? confirmFolderDeleteRef.current;
+    if (!folder) return;
+
+    const affectedIds = new Set(
+      conversationsRef.current
+        .filter(conversation => conversation.folderId === folder.id)
+        .map(conversation => conversation.id)
+    );
+    const affectedCount = affectedIds.size;
+
+    // Mark the relationship in the synchronous snapshot before waiting
+    // for queued writes. Later stream/rename snapshots will therefore
+    // persist the unfiled relationship as well.
+    conversationsRef.current = conversationsRef.current.map(conversation =>
+      conversation.folderId === folder.id
+        ? { ...conversation, folderId: null }
+        : conversation
+    );
+    setConversations(previous =>
+      previous.map(conversation =>
+        conversation.folderId === folder.id
+          ? { ...conversation, folderId: null }
+          : conversation
+      )
+    );
+
+    // Let writes already queued for these conversations finish before the
+    // transactional folder deletion. New writes see folderId = null above.
+    await Promise.all(
+      [...persistQueueRef.current.values()].map(pending =>
+        pending.catch(() => undefined)
+      )
+    );
+
+    try {
+      await deleteFolder(folder.id);
+    } catch {
+      setNotice("The folder could not be deleted. Your conversations are safe.");
+      // Restore the optimistic relationship without reloading IndexedDB;
+      // reloading could discard a conversation that is still streaming.
+      conversationsRef.current = conversationsRef.current.map(conversation =>
+        affectedIds.has(conversation.id)
+          ? { ...conversation, folderId: folder.id }
+          : conversation
+      );
+      setConversations(previous =>
+        previous.map(conversation =>
+          affectedIds.has(conversation.id)
+            ? { ...conversation, folderId: folder.id }
+            : conversation
+        )
+      );
+      setConfirmFolderDelete(null);
+      return;
+    }
+
+    setFolders(previous => previous.filter(item => item.id !== folder.id));
+    // A queued write may have updated the view while deletion was waiting;
+    // reapply only folderId so no streamed message is lost.
+    conversationsRef.current = conversationsRef.current.map(conversation =>
+      conversation.folderId === folder.id
+        ? { ...conversation, folderId: null }
+        : conversation
+    );
+    setConversations(previous =>
+      previous.map(conversation =>
+        conversation.folderId === folder.id
+          ? { ...conversation, folderId: null }
+          : conversation
+      )
+    );
+    if (
+      typeof activeFolder === "object" &&
+      activeFolder.id === folder.id
+    ) {
+      setActiveFolder("unfiled");
+    }
+    setConfirmFolderDelete(null);
+    showToast(
+      affectedCount > 0
+        ? `Folder deleted. ${affectedCount} conversation${affectedCount === 1 ? "" : "s"} kept as unfiled.`
+        : "Folder deleted"
+    );
+  };
+
+  // Keep Tab focus inside modal dialogs, including their form fields.
   const trapConfirmFocus = (e: ReactKeyboardEvent<HTMLElement>) => {
     if (e.key !== "Tab") return;
     const focusable = Array.from(
-      e.currentTarget.querySelectorAll<HTMLButtonElement>("button")
-    );
+      e.currentTarget.querySelectorAll<HTMLElement>(
+        'button, input, select, textarea, a[href], [tabindex]:not([tabindex="-1"])'
+      )
+    ).filter(element => !element.hasAttribute("disabled"));
     if (focusable.length === 0) return;
     const first = focusable[0];
     const last = focusable[focusable.length - 1];
@@ -1406,6 +1764,8 @@ export default function Home() {
     <main className="app-shell">
 
       <aside
+        id="conversation-sidebar"
+        aria-label="Conversation navigation"
         className={`sidebar ${
           sidebarOpen ? "expanded" : "collapsed"
         } ${mobileMenu ? "mobile-visible" : ""}`}
@@ -1425,7 +1785,15 @@ export default function Home() {
           <button
             className="icon-button sidebar-toggle"
             aria-label={sidebarOpen ? "Collapse sidebar" : "Expand sidebar"}
-            onClick={() => setSidebarOpen(!sidebarOpen)}
+            onClick={() => {
+              if (window.matchMedia("(max-width: 760px)").matches) {
+                // On small screens the top-bar button owns the drawer. Keep
+                // the sidebar expanded so closing it cannot strand the user.
+                setMobileMenu(false);
+              } else {
+                setSidebarOpen(!sidebarOpen);
+              }
+            }}
           >
             <ChevronLeft size={17} />
           </button>
@@ -1455,67 +1823,103 @@ export default function Home() {
             <div className="section-label">WORKSPACE</div>
 
             <button
-              className="nav-item"
-              onClick={() => setShowFolderInput(v => !v)}
+              type="button"
+              className={`nav-item folder-nav-item ${activeFolder === "all" ? "active" : ""}`}
+              aria-current={activeFolder === "all" ? "page" : undefined}
+              onClick={() => selectFolder("all")}
             >
-              <FolderPlus size={16} />
-              Folders
-              <Plus size={14} className="nav-trailing" />
+              <MessageSquarePlus size={16} />
+              <span>All conversations</span>
+              <span className="nav-count">{folderCounts.all}</span>
             </button>
 
-            {showFolderInput && (
-              <form
-                className="folder-form"
-                onSubmit={e => {
-                  e.preventDefault();
-                  startFolder();
-                }}
-              >
-                <input
-                  autoFocus
-                  value={folderName}
-                  onChange={e => setFolderName(e.target.value)}
-                  placeholder="Folder name"
-                />
-                <button type="submit">
-                  <Check size={14} />
-                </button>
-              </form>
-            )}
+            <button
+              type="button"
+              className={`nav-item folder-nav-item ${activeFolder === "unfiled" ? "active" : ""}`}
+              aria-current={activeFolder === "unfiled" ? "page" : undefined}
+              onClick={() => selectFolder("unfiled")}
+            >
+              <FolderOpen size={16} />
+              <span>Unfiled</span>
+              <span className="nav-count">{folderCounts.unfiled}</span>
+            </button>
 
-            {folders.map(f => (
-              <div className="folder-line" key={f.id}>
-                <span>▱</span>
-                {f.name}
-                <button
-                  onClick={async () => {
-                    await deleteFolder(f.id);
-                    // Update locally instead of refresh(): reloading
-                    // from IndexedDB would drop in-memory conversations
-                    // that are still streaming (not yet persisted).
-                    setFolders(p => p.filter(x => x.id !== f.id));
-                    setConversations(p =>
-                      p.map(c =>
-                        c.folderId === f.id
-                          ? { ...c, folderId: null }
-                          : c
-                      )
-                    );
-                  }}
-                  aria-label="Delete folder"
-                >
-                  <X size={13} />
-                </button>
-              </div>
-            ))}
+            <div className="section-label folder-section-label">
+              <span>FOLDERS</span>
+              <button
+                type="button"
+                className="folder-add-button"
+                aria-label="Create folder"
+                title="Create folder"
+                onClick={openCreateFolder}
+              >
+                <FolderPlus size={14} />
+              </button>
+            </div>
+
+            {folders.length === 0 ? (
+              <p className="empty-side folder-empty-side">
+                No folders yet. Create one to organize conversations.
+              </p>
+            ) : (
+              folders.map(folder => {
+                const selected =
+                  typeof activeFolder === "object" &&
+                  activeFolder.id === folder.id;
+                return (
+                  <div
+                    className={`folder-line ${selected ? "selected" : ""}`}
+                    key={folder.id}
+                  >
+                    <button
+                      type="button"
+                      className="folder-open"
+                      aria-label={`View folder ${folder.name}`}
+                      aria-current={selected ? "page" : undefined}
+                      onClick={() => selectFolder({ id: folder.id })}
+                    >
+                      <FolderIcon size={15} />
+                      <span className="folder-name">{folder.name}</span>
+                      <span className="nav-count">
+                        {folderCounts.byId.get(folder.id) ?? 0}
+                      </span>
+                    </button>
+                    <div className="folder-actions">
+                      <button
+                        type="button"
+                        className="folder-action"
+                        aria-label={`Rename folder ${folder.name}`}
+                        title="Rename folder"
+                        onClick={() => openRenameFolder(folder)}
+                      >
+                        <Pencil size={13} />
+                      </button>
+                      <button
+                        type="button"
+                        className="folder-action folder-action-danger"
+                        aria-label={`Delete folder ${folder.name}`}
+                        title="Delete folder"
+                        onClick={() => setConfirmFolderDelete(folder)}
+                      >
+                        <Trash2 size={13} />
+                      </button>
+                    </div>
+                  </div>
+                );
+              })
+            )}
 
             <div className="section-label recent-label">RECENT</div>
 
             {visible.length === 0 ? (
-              <p className="empty-side">
+              <p className="empty-side" aria-live="polite">
                 {query
-                  ? "No matching conversations"
-                  : "Your conversations will appear here."}
+                  ? "No matching conversations in this view"
+                  : activeFolder === "all"
+                    ? "Your conversations will appear here."
+                    : activeFolder === "unfiled"
+                      ? "No unfiled conversations."
+                      : "This folder is empty. Move a conversation here from its menu."}
               </p>
             ) : (
               visible.map(c => (
@@ -1624,6 +2028,34 @@ export default function Home() {
                           <button
                             type="button"
                             role="menuitem"
+                            className="conv-menu-item"
+                            data-menu-item
+                            onClick={() =>
+                              openMoveDialog(latestConversation(c))
+                            }
+                          >
+                            <FolderInput size={14} /> Move to folder
+                          </button>
+                          {c.folderId && (
+                            <button
+                              type="button"
+                              role="menuitem"
+                              className="conv-menu-item"
+                              data-menu-item
+                              onClick={() => {
+                                setOpenMenuId(null);
+                                void moveConversation(
+                                  latestConversation(c),
+                                  null
+                                );
+                              }}
+                            >
+                              <FolderOpen size={14} /> Remove from folder
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            role="menuitem"
                             className="conv-menu-item danger"
                             data-menu-item
                             onClick={() => {
@@ -1669,7 +2101,13 @@ export default function Home() {
           <div className="top-left">
             <button
               className="icon-button mobile-menu-button"
-              onClick={() => setMobileMenu(v => !v)}
+              aria-label={mobileMenu ? "Close navigation" : "Open navigation"}
+              aria-expanded={mobileMenu}
+              aria-controls="conversation-sidebar"
+              onClick={() => {
+                if (!mobileMenu && !sidebarOpen) setSidebarOpen(true);
+                setMobileMenu(value => !value);
+              }}
             >
               <Menu size={19} />
             </button>
@@ -2184,6 +2622,209 @@ export default function Home() {
 
             <div className="settings-footer">
               ShankarGPT · Created by Shankar Vangaveti · Think beyond answers.
+            </div>
+          </section>
+        </div>
+      )}
+
+      {folderDialog && (
+        <div
+          className="modal-backdrop folder-backdrop"
+          onMouseDown={e => {
+            if (e.target === e.currentTarget) closeFolderDialog();
+          }}
+        >
+          <section
+            className="confirm-modal folder-modal"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby={`${folderDialogId}-title`}
+            aria-describedby={`${folderDialogId}-description ${folderDialogId}-meta`}
+            aria-busy={folderSaving}
+            onKeyDown={trapConfirmFocus}
+          >
+            <div className="confirm-icon folder-dialog-icon" aria-hidden="true">
+              {folderDialog.mode === "create" ? (
+                <FolderPlus size={19} />
+              ) : (
+                <Pencil size={18} />
+              )}
+            </div>
+            <h2 id={`${folderDialogId}-title`}>
+              {folderDialog.mode === "create"
+                ? "Create a folder"
+                : "Rename folder"}
+            </h2>
+            <p id={`${folderDialogId}-description`}>
+              {folderDialog.mode === "create"
+                ? "Organize conversations without moving or changing their messages."
+                : "Choose a new name for this folder. Its conversations stay in place."}
+            </p>
+            <form
+              onSubmit={e => {
+                e.preventDefault();
+                void submitFolder();
+              }}
+            >
+              <label className="folder-field-label" htmlFor={`${folderDialogId}-name`}>
+                Folder name
+              </label>
+              <input
+                id={`${folderDialogId}-name`}
+                autoFocus
+                value={folderDraft}
+                onChange={e => {
+                  setFolderDraft(e.target.value);
+                  setFolderError("");
+                }}
+                placeholder="e.g. Research"
+                disabled={folderSaving}
+                aria-invalid={Boolean(folderError)}
+                aria-describedby={`${folderDialogId}-meta`}
+              />
+              <div className="folder-field-meta" id={`${folderDialogId}-meta`}>
+                <span>Up to 40 characters</span>
+                {folderError && (
+                  <span className="folder-error" role="alert">
+                    {folderError}
+                  </span>
+                )}
+              </div>
+              <div className="confirm-actions">
+                <button
+                  type="button"
+                  className="setting-action confirm-cancel"
+                  disabled={folderSaving}
+                  onClick={closeFolderDialog}
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  className="folder-save-button"
+                  disabled={folderSaving}
+                >
+                  <Check size={14} />
+                  {folderSaving
+                    ? "Saving…"
+                    : folderDialog.mode === "create"
+                      ? "Create folder"
+                      : "Save changes"}
+                </button>
+              </div>
+            </form>
+          </section>
+        </div>
+      )}
+
+      {moveDialogId && movingConversation && (
+        <div
+          className="modal-backdrop folder-backdrop"
+          onMouseDown={e => {
+            if (e.target === e.currentTarget) setMoveDialogId(null);
+          }}
+        >
+          <section
+            className="confirm-modal folder-modal"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="move-folder-title"
+            aria-describedby="move-folder-description"
+            onKeyDown={trapConfirmFocus}
+          >
+            <div className="confirm-icon folder-dialog-icon" aria-hidden="true">
+              <FolderInput size={19} />
+            </div>
+            <h2 id="move-folder-title">Move to folder</h2>
+            <p id="move-folder-description">
+              Choose a destination for “{movingConversation.title}”. Choose No
+              folder to remove it from its current folder.
+            </p>
+            <form
+              onSubmit={e => {
+                e.preventDefault();
+                void submitMove();
+              }}
+            >
+              <label className="folder-field-label" htmlFor="move-folder-destination">
+                Destination
+              </label>
+              <select
+                id="move-folder-destination"
+                autoFocus
+                value={moveFolderId}
+                onChange={e => setMoveFolderId(e.target.value)}
+              >
+                <option value="">No folder (All conversations)</option>
+                {folders.map(folder => (
+                  <option key={folder.id} value={folder.id}>
+                    {folder.name}
+                  </option>
+                ))}
+              </select>
+              {folders.length === 0 && (
+                <p className="folder-dialog-help">
+                  No folders yet. Create one from the sidebar, or choose No
+                  folder to remove this conversation.
+                </p>
+              )}
+              <div className="confirm-actions">
+                <button
+                  type="button"
+                  className="setting-action confirm-cancel"
+                  onClick={() => setMoveDialogId(null)}
+                >
+                  Cancel
+                </button>
+                <button type="submit" className="folder-save-button">
+                  <FolderInput size={14} /> Move conversation
+                </button>
+              </div>
+            </form>
+          </section>
+        </div>
+      )}
+
+      {confirmFolderDelete && (
+        <div
+          className="modal-backdrop confirm-backdrop"
+          onMouseDown={e => {
+            if (e.target === e.currentTarget) setConfirmFolderDelete(null);
+          }}
+        >
+          <section
+            className="confirm-modal"
+            role="alertdialog"
+            aria-modal="true"
+            aria-labelledby="confirm-folder-delete-title"
+            aria-describedby="confirm-folder-delete-desc"
+            onKeyDown={trapConfirmFocus}
+          >
+            <div className="confirm-icon" aria-hidden="true">
+              <Trash2 size={19} />
+            </div>
+            <h2 id="confirm-folder-delete-title">Delete this folder?</h2>
+            <p id="confirm-folder-delete-desc">
+              “{confirmFolderDelete.name}” will be removed. Its conversations
+              and messages will be preserved and moved to Unfiled, where they
+              remain available in All conversations.
+            </p>
+            <div className="confirm-actions">
+              <button
+                type="button"
+                className="setting-action confirm-cancel"
+                autoFocus
+                onClick={() => setConfirmFolderDelete(null)}
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                className="confirm-delete"
+                onClick={() => void confirmFolderDeletion()}
+              >
+                <Trash2 size={14} /> Delete folder
+              </button>
             </div>
           </section>
         </div>

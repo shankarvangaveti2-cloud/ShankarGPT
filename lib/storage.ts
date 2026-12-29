@@ -2,6 +2,70 @@
 import { openDB } from "idb";
 import type { Conversation, Folder, Message } from "@/types/chat";
 
+export const MAX_FOLDER_NAME_LENGTH = 40;
+
+export type FolderView = "all" | "unfiled" | { id: string };
+export type FolderNameError = "empty" | "too_long" | "duplicate";
+
+export function normalizeFolderName(name: string): string {
+  return name.trim().replace(/\s+/g, " ");
+}
+
+export function getFolderNameError(
+  name: string,
+  folders: readonly Folder[],
+  excludeId?: string
+): FolderNameError | null {
+  const normalized = normalizeFolderName(name);
+  if (!normalized) return "empty";
+  if (normalized.length > MAX_FOLDER_NAME_LENGTH) return "too_long";
+
+  const key = normalized.toLowerCase();
+  const duplicate = folders.some(
+    folder =>
+      folder.id !== excludeId &&
+      normalizeFolderName(folder.name).toLowerCase() === key
+  );
+  return duplicate ? "duplicate" : null;
+}
+
+// A conversation can outlive its folder (for example after an import or
+// another tab deletes a folder). Treat missing references as unfiled rather
+// than hiding the conversation or failing the whole load.
+export function normalizeFolderReferences(
+  conversations: readonly Conversation[],
+  folders: readonly Folder[]
+): Conversation[] {
+  const folderIds = new Set(folders.map(folder => folder.id));
+  return conversations.map(conversation =>
+    conversation.folderId && !folderIds.has(conversation.folderId)
+      ? { ...conversation, folderId: null }
+      : conversation
+  );
+}
+
+export function filterConversationsByFolder(
+  conversations: readonly Conversation[],
+  folders: readonly Folder[],
+  view: FolderView
+): Conversation[] {
+  const active = conversations.filter(conversation => !conversation.archived);
+  if (view === "all") return active;
+
+  const folderIds = new Set(folders.map(folder => folder.id));
+  if (view === "unfiled") {
+    return active.filter(
+      conversation =>
+        !conversation.folderId || !folderIds.has(conversation.folderId)
+    );
+  }
+
+  return active.filter(
+    conversation =>
+      conversation.folderId === view.id && folderIds.has(view.id)
+  );
+}
+
 // Retained verbatim through the ShankarGPT rebrand: renaming the
 // IndexedDB database would orphan every user's saved conversations.
 const DB_NAME = "koppugpt-local";
@@ -357,7 +421,13 @@ export async function replaceDatabase(data: unknown): Promise<void> {
   await tx.objectStore("conversations").clear();
   await tx.objectStore("folders").clear();
 
-  for (const conversation of conversations) {
+  // A backup can outlive a folder deletion. Keep the conversation, but
+  // store it as unfiled instead of preserving a dangling relationship.
+  const normalizedConversations = normalizeFolderReferences(
+    conversations,
+    folders
+  );
+  for (const conversation of normalizedConversations) {
     await tx.objectStore("conversations").put(conversation);
   }
   for (const folder of folders) {
