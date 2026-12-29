@@ -4,7 +4,7 @@ import { memo, useCallback, useEffect, useId, useMemo, useRef, useState } from "
 import type { KeyboardEvent as ReactKeyboardEvent, ReactNode } from "react";
 import {
   Archive, ArchiveRestore, ArrowUp, BookOpen, Check, ChevronDown, ChevronLeft, Compass, Copy,
-  Folder as FolderIcon, FolderInput, FolderOpen, FolderPlus, Hammer, Menu,
+  Folder as FolderIcon, FolderInput, FolderOpen, FolderPlus, Hammer, ListChecks, Menu,
   MessageSquarePlus, Moon, MoreHorizontal, Pencil, Pin, PinOff, Plus,
   RotateCw, Search, Settings2, Sparkles, Square, Sun, Trash2, X, Zap
 } from "lucide-react";
@@ -18,7 +18,8 @@ import {
   deleteConversation, deleteFolder, filterConversationsByFolder,
   getConversations, getFolderNameError, getFolders,
   normalizeFolderName, normalizeFolderReferences, saveConversation,
-  saveFolder, replaceDatabase, clearDatabase
+  saveFolder, replaceDatabase, clearDatabase, saveConversationsBatch,
+  deleteConversationsBatch
 } from "@/lib/storage";
 import type { FolderView } from "@/lib/storage";
 import {
@@ -32,6 +33,16 @@ import {
   firstRegenerationIndex,
   withoutStaleResponses,
 } from "@/lib/conversationEditing";
+import {
+  getBulkConversationUpdate,
+  pruneConversationSelection,
+  selectVisibleConversations,
+  toggleConversationSelection,
+} from "@/lib/bulkConversations";
+import type {
+  BulkConversationAction,
+  BulkConversationUpdate,
+} from "@/lib/bulkConversations";
 
 // "auto" is the default for new users: the server routes each request
 // to a category deterministically (lib/ai/models.ts (Auto routing section)). A saved manual
@@ -49,6 +60,7 @@ type FolderDialogState =
   | { mode: "create" }
   | { mode: "rename"; folder: Folder }
   | null;
+type BulkDialogState = { mode: "move" | "delete" } | null;
 
 const isChatMode = (value: string | null): value is ChatMode =>
   MODEL_OPTIONS.some(option => option.value === value);
@@ -360,6 +372,13 @@ export default function Home() {
   const [confirmArchivedDelete, setConfirmArchivedDelete] =
     useState<Conversation | null>(null);
   const [toast, setToast] = useState("");
+  const [selectionMode, setSelectionMode] = useState(false);
+  const [selectedIds, setSelectedIds] = useState<ReadonlySet<string>>(
+    new Set()
+  );
+  const [bulkBusy, setBulkBusy] = useState(false);
+  const [bulkDialog, setBulkDialog] = useState<BulkDialogState>(null);
+  const [bulkFolderId, setBulkFolderId] = useState("");
 
   // One AbortController per in-flight conversation (keyed by conversation
   // id), so stopping or finishing one request can never cancel or clear
@@ -403,6 +422,10 @@ export default function Home() {
   const folderDialogId = useId();
   const folderSavingRef = useRef(false);
   const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const selectedIdsRef = useRef<ReadonlySet<string>>(new Set());
+  const selectionModeRef = useRef(false);
+  const bulkBusyRef = useRef(false);
+  const bulkDialogRef = useRef<BulkDialogState>(null);
 
   const active = conversations.find(c => c.id === activeId) || null;
   const activeArchived = Boolean(active?.archived);
@@ -499,6 +522,28 @@ export default function Home() {
     );
   }, [archivedConversations, archivedQuery]);
 
+  const selectionVisible = showArchived ? archivedVisible : visible;
+  const selectedVisible = useMemo(
+    () => selectionVisible.filter(conversation => selectedIds.has(conversation.id)),
+    [selectionVisible, selectedIds]
+  );
+  const selectedCount = selectedVisible.length;
+
+  // Selection is always a subset of the current visible list. This also
+  // removes IDs after a refresh, import, delete, or another tab changes data.
+  useEffect(() => {
+    const current = selectedIdsRef.current;
+    if (current.size === 0) return;
+    const visibleIds = selectionVisible.map(conversation => conversation.id);
+    const next = pruneConversationSelection(current, visibleIds);
+    const changed =
+      next.size !== current.size || [...next].some(id => !current.has(id));
+    if (changed) {
+      selectedIdsRef.current = next;
+      setSelectedIds(next);
+    }
+  }, [selectionVisible]);
+
   // Load conversations and folders.
   const refresh = useCallback(async () => {
     const [cs, fs] = await Promise.all([
@@ -563,6 +608,18 @@ export default function Home() {
     openMenuIdRef.current = openMenuId;
   }, [openMenuId]);
 
+  useEffect(() => {
+    selectedIdsRef.current = selectedIds;
+  }, [selectedIds]);
+
+  useEffect(() => {
+    selectionModeRef.current = selectionMode;
+  }, [selectionMode]);
+
+  useEffect(() => {
+    bulkDialogRef.current = bulkDialog;
+  }, [bulkDialog]);
+
   // A folder can be deleted in another tab. Fall back to the complete
   // conversation list instead of leaving a permanent, empty filter.
   useEffect(() => {
@@ -597,6 +654,51 @@ export default function Home() {
     setToast(message);
     if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
     toastTimerRef.current = setTimeout(() => setToast(""), 2800);
+  };
+
+  const replaceSelection = useCallback((next: ReadonlySet<string>) => {
+    selectedIdsRef.current = next;
+    setSelectedIds(next);
+  }, []);
+
+  const clearSelection = useCallback(
+    () => replaceSelection(new Set()),
+    [replaceSelection]
+  );
+
+  const exitSelection = useCallback(() => {
+    clearSelection();
+    selectionModeRef.current = false;
+    bulkDialogRef.current = null;
+    setSelectionMode(false);
+    setBulkDialog(null);
+    setBulkFolderId("");
+  }, [clearSelection]);
+
+  const startSelection = useCallback(() => {
+    replaceSelection(new Set());
+    selectionModeRef.current = true;
+    setSelectionMode(true);
+  }, [replaceSelection]);
+
+  const toggleSelection = useCallback((id: string) => {
+    replaceSelection(toggleConversationSelection(selectedIdsRef.current, id));
+    selectionModeRef.current = true;
+    setSelectionMode(true);
+  }, [replaceSelection]);
+
+  const selectAllVisible = () => {
+    replaceSelection(
+      selectVisibleConversations(selectionVisible.map(c => c.id))
+    );
+    selectionModeRef.current = true;
+    setSelectionMode(true);
+  };
+
+  const openConversation = (id: string) => {
+    if (selectionMode || selectedIdsRef.current.size > 0) exitSelection();
+    setActiveId(id);
+    setMobileMenu(false);
   };
 
   useEffect(() => {
@@ -647,6 +749,7 @@ export default function Home() {
 
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
         e.preventDefault();
+        exitSelection();
         setActiveId(null);
         setInput("");
         setNotice("");
@@ -657,6 +760,15 @@ export default function Home() {
       }
 
       if (e.key === "Escape") {
+        // Bulk dialogs use the same Escape and focus behavior as existing
+        // in-app confirmations, but cannot be dismissed while writing.
+        if (bulkDialogRef.current) {
+          if (!bulkBusyRef.current) {
+            setBulkDialog(null);
+            setBulkFolderId("");
+          }
+          return;
+        }
         // Priority: delete confirmation first, then the actions menu
         // (returning focus to its trigger), then other surfaces.
         if (confirmDeleteRef.current) {
@@ -695,6 +807,10 @@ export default function Home() {
           menuTriggerRefs.current.get(id)?.focus();
           return;
         }
+        if (selectionModeRef.current || selectedIdsRef.current.size > 0) {
+          exitSelection();
+          return;
+        }
         setSettingsOpen(false);
         setMobileMenu(false);
         return;
@@ -708,7 +824,7 @@ export default function Home() {
 
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, []);
+  }, [exitSelection]);
 
   // Save a conversation locally. Writes for the same conversation are
   // serialized through a per-conversation promise chain so a slower,
@@ -825,6 +941,7 @@ export default function Home() {
   };
 
   const newChat = () => {
+    exitSelection();
     // Deliberately do not abort anything or reset any streaming state
     // here: a response still generating for the previous conversation
     // keeps streaming into that conversation in the background, and this
@@ -913,6 +1030,7 @@ export default function Home() {
   };
 
   const selectFolder = (view: FolderView) => {
+    exitSelection();
     setActiveFolder(view);
     setShowArchived(false);
     setOpenMenuId(null);
@@ -920,10 +1038,17 @@ export default function Home() {
   };
 
   const toggleArchived = () => {
+    exitSelection();
     setShowArchived(value => !value);
     setOpenMenuId(null);
     setActiveId(null);
     setNotice("");
+  };
+
+  const updateSearch = (value: string) => {
+    if (selectionMode || selectedIdsRef.current.size > 0) exitSelection();
+    if (showArchived) setArchivedQuery(value);
+    else setQuery(value);
   };
 
   // Keep the synchronous snapshot used by streaming saves in step with
@@ -1949,7 +2074,8 @@ export default function Home() {
   };
 
   const restoreConversation = async (
-    conversation: Conversation
+    conversation: Conversation,
+    { preserveView = false }: { preserveView?: boolean } = {}
   ): Promise<boolean> => {
     const latest = latestConversation(conversation);
     if (!latest.archived) return true;
@@ -1974,13 +2100,16 @@ export default function Home() {
       return false;
     }
 
-    setShowArchived(false);
-    setActiveFolder(folderId ? { id: folderId } : "unfiled");
+    if (!preserveView) {
+      setShowArchived(false);
+      setActiveFolder(folderId ? { id: folderId } : "unfiled");
+    }
     showToast("Conversation restored");
     return true;
   };
 
   const openArchivedConversation = (conversation: Conversation) => {
+    if (selectionMode || selectedIdsRef.current.size > 0) exitSelection();
     setActiveId(conversation.id);
     setShowArchived(true);
     setInput("");
@@ -2073,6 +2202,288 @@ export default function Home() {
     }
   };
 
+  const applyBulkViewUpdates = (
+    updates: ReadonlyMap<string, BulkConversationUpdate>
+  ) => {
+    conversationsRef.current = conversationsRef.current.map(conversation => {
+      const update = updates.get(conversation.id);
+      return update ? { ...conversation, ...update } : conversation;
+    });
+    setConversations(previous =>
+      previous
+        .map(conversation => {
+          const update = updates.get(conversation.id);
+          return update ? { ...conversation, ...update } : conversation;
+        })
+        .sort(compareConversations)
+    );
+  };
+
+  const removeBulkFromView = (ids: ReadonlySet<string>) => {
+    conversationsRef.current = conversationsRef.current.filter(
+      conversation => !ids.has(conversation.id)
+    );
+    setConversations(previous =>
+      previous.filter(conversation => !ids.has(conversation.id))
+    );
+    if (activeIdRef.current && ids.has(activeIdRef.current)) {
+      activeIdRef.current = null;
+      setActiveId(null);
+    }
+  };
+
+  const openBulkDialog = (mode: "move" | "delete") => {
+    if (bulkBusyRef.current || selectedCount === 0) return;
+    const next = { mode } as const;
+    bulkDialogRef.current = next;
+    setBulkDialog(next);
+    setBulkFolderId("");
+    setOpenMenuId(null);
+  };
+
+  const closeBulkDialog = () => {
+    if (bulkBusyRef.current) return;
+    bulkDialogRef.current = null;
+    setBulkDialog(null);
+    setBulkFolderId("");
+  };
+
+  const finishBulkSelection = (completedIds: readonly string[]) => {
+    const completed = new Set(completedIds);
+    const remaining = new Set(
+      [...selectedIdsRef.current].filter(id => !completed.has(id))
+    );
+    replaceSelection(remaining);
+    if (remaining.size === 0) {
+      selectionModeRef.current = false;
+      setSelectionMode(false);
+    }
+  };
+
+  const runBulkAction = async (
+    action: BulkConversationAction,
+    options: { folderId?: string | null } = {}
+  ): Promise<boolean> => {
+    // The ref guard closes the double-click window before React renders the
+    // disabled toolbar state.
+    if (bulkBusyRef.current) return false;
+
+    const ids = [...selectedIdsRef.current].filter(id => {
+      const conversation = conversationsRef.current.find(c => c.id === id);
+      return conversation && (showArchived ? conversation.archived : !conversation.archived);
+    });
+    if (ids.length === 0) {
+      setNotice("Select at least one visible conversation first.");
+      return false;
+    }
+    if (
+      action === "move" &&
+      options.folderId &&
+      !folders.some(folder => folder.id === options.folderId)
+    ) {
+      setNotice("That folder no longer exists. Choose another destination.");
+      return false;
+    }
+
+    const actionLabels: Record<BulkConversationAction, string> = {
+      move: "moved",
+      archive: "archived",
+      restore: "restored",
+      pin: "pinned",
+      unpin: "unpinned",
+      delete: "deleted",
+    };
+    const showBulkSuccess = (count: number) => {
+      showToast(
+        `${count} conversation${count === 1 ? "" : "s"} ${actionLabels[action]}`
+      );
+    };
+
+    bulkBusyRef.current = true;
+    setBulkBusy(true);
+
+    try {
+      // Existing single-conversation actions already coordinate with an
+      // active stream and its per-conversation write queue. Use them for
+      // this uncommon case instead of risking a batch snapshot overwrite.
+      if (ids.some(id => streamingRef.current.has(id))) {
+        const results: boolean[] = [];
+        for (const id of ids) {
+          const conversation = conversationsRef.current.find(c => c.id === id);
+          if (!conversation) {
+            results.push(false);
+            continue;
+          }
+          let saved = false;
+          switch (action) {
+            case "move":
+              saved = await moveConversation(conversation, options.folderId ?? null);
+              break;
+            case "archive":
+              saved = await archiveConversation(conversation);
+              break;
+            case "restore":
+              saved = await restoreConversation(conversation, { preserveView: true });
+              break;
+            case "pin":
+            case "unpin":
+              saved = await persist({
+                ...conversation,
+                pinned: action === "pin",
+                updatedAt: now(),
+              });
+              break;
+            case "delete":
+              saved = await remove(id);
+              break;
+          }
+          results.push(saved);
+        }
+        const succeededIds = ids.filter((_, index) => results[index]);
+        finishBulkSelection(succeededIds);
+        const failedCount = ids.length - succeededIds.length;
+        if (failedCount === 0) {
+          showBulkSuccess(succeededIds.length);
+          return true;
+        }
+        setNotice(
+          `Bulk action completed for ${succeededIds.length} conversation${succeededIds.length === 1 ? "" : "s"}; ${failedCount} could not be completed. Your selection was kept for retry.`
+        );
+        return false;
+      }
+
+      if (action === "delete") {
+        const previousWrites = ids
+          .map(id => persistQueueRef.current.get(id))
+          .filter((write): write is Promise<unknown> => write !== undefined);
+        // Invalidate first so a late stream completion cannot recreate or
+        // overwrite a conversation while the delete transaction is running.
+        ids.forEach(invalidateRequest);
+        const run = Promise.all(previousWrites)
+          .catch(() => undefined)
+          .then(() => deleteConversationsBatch(ids));
+        ids.forEach(id => persistQueueRef.current.set(id, run));
+        try {
+          await run;
+        } catch {
+          setNotice("The selected conversations could not be deleted. Please try again.");
+          return false;
+        } finally {
+          ids.forEach(id => {
+            if (persistQueueRef.current.get(id) === run) {
+              persistQueueRef.current.delete(id);
+            }
+          });
+        }
+        removeBulkFromView(new Set(ids));
+        finishBulkSelection(ids);
+        showBulkSuccess(ids.length);
+        return true;
+      }
+
+      const timestamp = now();
+      const updates = new Map<string, BulkConversationUpdate>();
+      const previous = new Map<string, Conversation>();
+      for (const id of ids) {
+        const conversation = conversationsRef.current.find(c => c.id === id);
+        if (!conversation) continue;
+        previous.set(id, conversation);
+        const folderId =
+          action === "restore"
+            ? conversation.folderId && folders.some(folder => folder.id === conversation.folderId)
+              ? conversation.folderId
+              : null
+            : options.folderId ?? null;
+        updates.set(
+          id,
+          getBulkConversationUpdate(conversation, action, {
+            folderId,
+            updatedAt: timestamp,
+          })
+        );
+      }
+
+      // Update counts and filtering immediately, before the asynchronous
+      // transaction. Only metadata is changed; messages remain untouched.
+      applyBulkViewUpdates(updates);
+      if (
+        (action === "archive" || action === "restore") &&
+        activeIdRef.current &&
+        ids.includes(activeIdRef.current)
+      ) {
+        activeIdRef.current = null;
+        setActiveId(null);
+      }
+
+      const previousWrites = ids
+        .map(id => persistQueueRef.current.get(id))
+        .filter((write): write is Promise<unknown> => write !== undefined);
+      let savedCount = 0;
+      const run = Promise.all(previousWrites)
+        .catch(() => undefined)
+        .then(async () => {
+          const latest = conversationsRef.current;
+          const toSave = ids
+            .map(id => {
+              const conversation = latest.find(c => c.id === id);
+              const update = updates.get(id);
+              return conversation && update
+                ? { ...conversation, ...update }
+                : null;
+            })
+            .filter((conversation): conversation is Conversation => conversation !== null);
+          savedCount = toSave.length;
+          await saveConversationsBatch(toSave);
+        });
+      // Share one queued transaction across every selected ID. A stream that
+      // finishes later queues its existing persist() call behind this run.
+      ids.forEach(id => persistQueueRef.current.set(id, run));
+      try {
+        await run;
+      } catch {
+        const rollback = new Map<string, BulkConversationUpdate>();
+        for (const [id, conversation] of previous) {
+          const update = updates.get(id);
+          if (!update) continue;
+          rollback.set(id, {
+            ...("folderId" in update ? { folderId: conversation.folderId } : {}),
+            ...("archived" in update ? { archived: conversation.archived } : {}),
+            ...("pinned" in update ? { pinned: conversation.pinned } : {}),
+            ...("updatedAt" in update ? { updatedAt: conversation.updatedAt } : {}),
+          });
+        }
+        applyBulkViewUpdates(rollback);
+        setNotice("The bulk change could not be saved. Your previous metadata was restored.");
+        return false;
+      } finally {
+        ids.forEach(id => {
+          if (persistQueueRef.current.get(id) === run) {
+            persistQueueRef.current.delete(id);
+          }
+        });
+      }
+
+      finishBulkSelection(ids);
+      showBulkSuccess(savedCount);
+      return true;
+    } finally {
+      bulkBusyRef.current = false;
+      setBulkBusy(false);
+    }
+  };
+
+  const submitBulkMove = async () => {
+    const saved = await runBulkAction("move", {
+      folderId: bulkFolderId || null,
+    });
+    if (saved) closeBulkDialog();
+  };
+
+  const confirmBulkDeletion = async () => {
+    const saved = await runBulkAction("delete");
+    if (saved) closeBulkDialog();
+  };
+
   return (
     <main className="app-shell">
 
@@ -2124,11 +2535,7 @@ export default function Home() {
             <input
               ref={searchRef}
               value={showArchived ? archivedQuery : query}
-              onChange={e =>
-                showArchived
-                  ? setArchivedQuery(e.target.value)
-                  : setQuery(e.target.value)
-              }
+              onChange={e => updateSearch(e.target.value)}
               placeholder={
                 showArchived
                   ? "Search archived conversations"
@@ -2141,6 +2548,114 @@ export default function Home() {
               }
             />
             <span>/</span>
+          </div>
+        )}
+
+        {sidebarOpen && (selectionMode || selectedCount > 0) && (
+          <div
+            className="bulk-selection-panel"
+            aria-busy={bulkBusy}
+            data-selection-count={selectedCount}
+          >
+            <div className="selection-summary" role="status" aria-live="polite">
+              <ListChecks size={14} />
+              <span>{selectedCount} selected</span>
+            </div>
+            <div className="selection-controls">
+              <button
+                type="button"
+                disabled={bulkBusy || selectionVisible.length === 0}
+                title="Select all visible conversations"
+                onClick={selectAllVisible}
+              >
+                Select all
+              </button>
+              <button
+                type="button"
+                disabled={bulkBusy || selectedCount === 0}
+                title="Clear selected conversations"
+                onClick={clearSelection}
+              >
+                Clear selection
+              </button>
+              <button
+                type="button"
+                aria-label="Exit selection mode"
+                title="Exit selection mode"
+                disabled={bulkBusy}
+                onClick={exitSelection}
+              >
+                Exit
+              </button>
+            </div>
+            {selectedCount > 0 && (
+              <div className="bulk-actions" role="toolbar" aria-label="Bulk conversation actions">
+                {!showArchived && (
+                  <button
+                    type="button"
+                    data-bulk-action="move"
+                    title="Move selected conversations to a folder"
+                    disabled={bulkBusy}
+                    onClick={() => openBulkDialog("move")}
+                  >
+                    <FolderInput size={13} /> Move to folder
+                  </button>
+                )}
+                {showArchived ? (
+                  <button
+                    type="button"
+                    data-bulk-action="restore"
+                    title="Restore selected archived conversations"
+                    disabled={bulkBusy}
+                    onClick={() => void runBulkAction("restore")}
+                  >
+                    <ArchiveRestore size={13} /> Restore
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    data-bulk-action="archive"
+                    title="Archive selected conversations"
+                    disabled={bulkBusy}
+                    onClick={() => void runBulkAction("archive")}
+                  >
+                    <Archive size={13} /> Archive
+                  </button>
+                )}
+                {selectedVisible.some(c => !c.pinned) && (
+                  <button
+                    type="button"
+                    data-bulk-action="pin"
+                    title="Pin selected conversations"
+                    disabled={bulkBusy}
+                    onClick={() => void runBulkAction("pin")}
+                  >
+                    <Pin size={13} /> Pin
+                  </button>
+                )}
+                {selectedVisible.some(c => c.pinned) && (
+                  <button
+                    type="button"
+                    data-bulk-action="unpin"
+                    title="Unpin selected conversations"
+                    disabled={bulkBusy}
+                    onClick={() => void runBulkAction("unpin")}
+                  >
+                    <PinOff size={13} /> Unpin
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className="bulk-action-danger"
+                  data-bulk-action="delete"
+                  title={showArchived ? "Permanently delete selected archived conversations" : "Delete selected conversations"}
+                  disabled={bulkBusy}
+                  onClick={() => openBulkDialog("delete")}
+                >
+                  <Trash2 size={13} /> {showArchived ? "Delete permanently" : "Delete"}
+                </button>
+              </div>
+            )}
           </div>
         )}
 
@@ -2256,7 +2771,17 @@ export default function Home() {
             )}
 
             <div className="section-label recent-label">
-              {showArchived ? "ARCHIVED" : "RECENT"}
+              <span>{showArchived ? "ARCHIVED" : "RECENT"}</span>
+              <button
+                type="button"
+                className="selection-mode-toggle"
+                aria-label={selectionMode ? "Exit selection mode" : "Select conversations"}
+                title={selectionMode ? "Exit selection mode" : "Select conversations"}
+                onClick={() => selectionMode ? exitSelection() : startSelection()}
+              >
+                <ListChecks size={12} />
+                {selectionMode ? "Done" : "Select"}
+              </button>
             </div>
 
             {!showArchived && (
@@ -2294,12 +2819,20 @@ export default function Home() {
                     />
                   ) : (
                     <>
+                      <input
+                        type="checkbox"
+                        className="conversation-checkbox"
+                        aria-label={`Select ${c.title}`}
+                        data-selection-id={c.id}
+                        title="Select conversation"
+                        checked={selectedIds.has(c.id)}
+                        disabled={bulkBusy}
+                        onClick={event => event.stopPropagation()}
+                        onChange={() => toggleSelection(c.id)}
+                      />
                       <button
                         className="conversation-open"
-                        onClick={() => {
-                          setActiveId(c.id);
-                          setMobileMenu(false);
-                        }}
+                        onClick={() => openConversation(c.id)}
                       >
                         <MessageSquarePlus size={15} />
                         <span>{c.title}</span>
@@ -2436,6 +2969,17 @@ export default function Home() {
                     key={c.id}
                     data-conv-menu={c.id}
                   >
+                    <input
+                      type="checkbox"
+                      className="conversation-checkbox"
+                      aria-label={`Select ${c.title}`}
+                      data-selection-id={c.id}
+                      title="Select archived conversation"
+                      checked={selectedIds.has(c.id)}
+                      disabled={bulkBusy}
+                      onClick={event => event.stopPropagation()}
+                      onChange={() => toggleSelection(c.id)}
+                    />
                     <button
                       className="conversation-open archived-open"
                       onClick={() => openArchivedConversation(c)}
@@ -3088,6 +3632,123 @@ export default function Home() {
               ShankarGPT · Created by Shankar Vangaveti · Think beyond answers.
             </div>
           </section>
+        </div>
+      )}
+
+      {bulkDialog && (
+        <div
+          className={`modal-backdrop ${bulkDialog.mode === "delete" ? "confirm-backdrop" : "folder-backdrop"}`}
+          onMouseDown={event => {
+            if (event.target === event.currentTarget) closeBulkDialog();
+          }}
+        >
+          {bulkDialog.mode === "move" ? (
+            <section
+              className="confirm-modal folder-modal"
+              role="dialog"
+              aria-modal="true"
+              aria-labelledby="bulk-move-title"
+              aria-describedby="bulk-move-description"
+              aria-busy={bulkBusy}
+              onKeyDown={trapConfirmFocus}
+            >
+              <div className="confirm-icon folder-dialog-icon" aria-hidden="true">
+                <FolderInput size={19} />
+              </div>
+              <h2 id="bulk-move-title">Move {selectedCount} conversations</h2>
+              <p id="bulk-move-description">
+                Choose a destination for the selected conversations. Choose No
+                folder to remove them from their current folders.
+              </p>
+              <form
+                onSubmit={event => {
+                  event.preventDefault();
+                  void submitBulkMove();
+                }}
+              >
+                <label className="folder-field-label" htmlFor="bulk-move-folder-destination">
+                  Destination
+                </label>
+                <select
+                  id="bulk-move-folder-destination"
+                  autoFocus
+                  value={bulkFolderId}
+                  disabled={bulkBusy}
+                  onChange={event => setBulkFolderId(event.target.value)}
+                >
+                  <option value="">No folder (remove from folders)</option>
+                  {folders.map(folder => (
+                    <option key={folder.id} value={folder.id}>
+                      {folder.name}
+                    </option>
+                  ))}
+                </select>
+                {folders.length === 0 && (
+                  <p className="folder-dialog-help">
+                    No folders yet. Choose No folder to remove the selected
+                    conversations from their current folders.
+                  </p>
+                )}
+                <div className="confirm-actions">
+                  <button
+                    type="button"
+                    className="setting-action confirm-cancel"
+                    disabled={bulkBusy}
+                    onClick={closeBulkDialog}
+                  >
+                    Cancel
+                  </button>
+                  <button type="submit" className="folder-save-button" disabled={bulkBusy}>
+                    <FolderInput size={14} />
+                    {bulkBusy ? "Moving…" : `Move ${selectedCount} conversations`}
+                  </button>
+                </div>
+              </form>
+            </section>
+          ) : (
+            <section
+              className="confirm-modal"
+              role="alertdialog"
+              aria-modal="true"
+              aria-labelledby="bulk-delete-title"
+              aria-describedby="bulk-delete-description"
+              aria-busy={bulkBusy}
+              onKeyDown={trapConfirmFocus}
+            >
+              <div className="confirm-icon" aria-hidden="true">
+                <Trash2 size={19} />
+              </div>
+              <h2 id="bulk-delete-title">
+                Delete {selectedCount} {showArchived ? "archived " : ""}conversation{selectedCount === 1 ? "" : "s"}?
+              </h2>
+              <p id="bulk-delete-description">
+                {selectedCount} selected {showArchived ? "archived " : ""}conversation{selectedCount === 1 ? "" : "s"} and all of
+                their messages will be permanently deleted. This cannot be undone.
+              </p>
+              <div className="confirm-actions">
+                <button
+                  type="button"
+                  className="setting-action confirm-cancel"
+                  autoFocus
+                  disabled={bulkBusy}
+                  onClick={closeBulkDialog}
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  className="confirm-delete"
+                  disabled={bulkBusy}
+                  onClick={() => void confirmBulkDeletion()}
+                >
+                  <Trash2 size={14} />
+                  {bulkBusy
+                    ? "Deleting…"
+                    : `Delete ${selectedCount} ${showArchived ? "archived " : ""}conversation${selectedCount === 1 ? "" : "s"}${showArchived ? " permanently" : ""}`}
+                </button>
+              </div>
+            </section>
+          )}
         </div>
       )}
 

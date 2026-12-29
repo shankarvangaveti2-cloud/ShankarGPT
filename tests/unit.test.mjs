@@ -22,6 +22,7 @@ const { createMemoryRateLimiter } = await import(
 const storage = await import("../lib/storage.ts");
 const titles = await import("../lib/titles.ts");
 const editing = await import("../lib/conversationEditing.ts");
+const bulk = await import("../lib/bulkConversations.ts");
 
 test("all four categories resolve to their exact NVIDIA model IDs", () => {
   assert.equal(resolveModel("reasoning")?.id, "moonshotai/kimi-k3.1-pro");
@@ -1091,4 +1092,86 @@ test("title provenance and regeneration markers survive IndexedDB round trips", 
     }),
     /invalid_import/
   );
+});
+
+test("bulk selection toggles, selects only visible IDs, and prunes stale IDs", () => {
+  const one = bulk.toggleConversationSelection(new Set(), "a");
+  const two = bulk.toggleConversationSelection(one, "b");
+  assert.deepEqual([...two].sort(), ["a", "b"]);
+  assert.deepEqual([...bulk.toggleConversationSelection(two, "a")], ["b"]);
+
+  const visible = bulk.selectVisibleConversations(["a", "c"]);
+  assert.deepEqual([...visible].sort(), ["a", "c"]);
+  assert.equal(visible.has("hidden"), false);
+
+  const pruned = bulk.pruneConversationSelection(
+    new Set(["a", "hidden", "deleted"]),
+    ["a", "c"]
+  );
+  assert.deepEqual([...pruned], ["a"]);
+});
+
+test("bulk metadata updates preserve messages, IDs, and unrelated metadata", () => {
+  const original = {
+    id: "bulk-original",
+    title: "Keep this title",
+    titleSource: "manual",
+    createdAt: 1,
+    updatedAt: 10,
+    pinned: false,
+    folderId: "f1",
+    messages: [{ id: "m1", role: "user", content: "preserve me", createdAt: 1 }],
+  };
+  const moved = bulk.applyBulkConversationUpdate(original, "move", { folderId: "f2" });
+  assert.equal(moved.folderId, "f2");
+  assert.deepEqual(moved.messages, original.messages);
+  assert.equal(moved.title, original.title);
+  assert.equal(moved.titleSource, original.titleSource);
+
+  const archived = bulk.applyBulkConversationUpdate(moved, "archive");
+  assert.equal(archived.archived, true);
+  assert.equal(archived.folderId, "f2");
+  const restored = bulk.applyBulkConversationUpdate(archived, "restore", { folderId: "f2" });
+  assert.equal(restored.archived, false);
+  assert.equal(restored.folderId, "f2");
+  const pinned = bulk.applyBulkConversationUpdate(restored, "pin", { updatedAt: 20 });
+  assert.equal(pinned.pinned, true);
+  assert.equal(pinned.updatedAt, 20);
+  const unpinned = bulk.applyBulkConversationUpdate(pinned, "unpin", { updatedAt: 21 });
+  assert.equal(unpinned.pinned, false);
+  assert.deepEqual(unpinned.messages, original.messages);
+});
+
+test("bulk IndexedDB batches save and delete complete records", async () => {
+  const makeConversation = id => ({
+    id,
+    title: `Bulk ${id}`,
+    createdAt: 1,
+    updatedAt: 2,
+    folderId: "f1",
+    messages: [{ id: `m-${id}`, role: "user", content: `message ${id}`, createdAt: 1 }],
+  });
+  await storage.replaceDatabase({
+    version: 1,
+    conversations: [],
+    folders: [{ id: "f1", name: "Work", createdAt: 1 }],
+  });
+  await storage.saveConversationsBatch([makeConversation("a"), makeConversation("b")]);
+  let stored = await storage.getConversations();
+  assert.deepEqual(stored.map(conversation => conversation.id).sort(), ["a", "b"]);
+  assert.equal(stored.find(conversation => conversation.id === "a").folderId, "f1");
+
+  await storage.saveConversationsBatch([
+    { ...makeConversation("a"), archived: true, pinned: true },
+    { ...makeConversation("b"), folderId: null },
+  ]);
+  stored = await storage.getConversations();
+  assert.equal(stored.find(conversation => conversation.id === "a").archived, true);
+  assert.equal(stored.find(conversation => conversation.id === "a").pinned, true);
+  assert.equal(stored.find(conversation => conversation.id === "b").folderId, null);
+
+  await storage.deleteConversationsBatch(["a", "a", "missing"]);
+  stored = await storage.getConversations();
+  assert.deepEqual(stored.map(conversation => conversation.id), ["b"]);
+  assert.equal(stored[0].messages[0].content, "message b");
 });

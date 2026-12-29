@@ -144,9 +144,40 @@ export async function saveConversation(conversation: Conversation) {
   await db.put("conversations", conversation);
 }
 
+/**
+ * Persist a set of conversation snapshots in one IndexedDB transaction.
+ * The transaction is all-or-nothing, so a failed bulk save cannot leave a
+ * partially updated set of conversations behind.
+ */
+export async function saveConversationsBatch(
+  conversations: readonly Conversation[]
+) {
+  if (conversations.length === 0) return;
+  const db = await getDB();
+  const tx = db.transaction("conversations", "readwrite");
+  const store = tx.objectStore("conversations");
+  for (const conversation of conversations) {
+    await store.put(conversation);
+  }
+  await tx.done;
+}
+
 export async function deleteConversation(id: string) {
   const db = await getDB();
   await db.delete("conversations", id);
+}
+
+/** Delete a unique set of conversations in one transaction. */
+export async function deleteConversationsBatch(ids: readonly string[]) {
+  const uniqueIds = [...new Set(ids)];
+  if (uniqueIds.length === 0) return;
+  const db = await getDB();
+  const tx = db.transaction("conversations", "readwrite");
+  const store = tx.objectStore("conversations");
+  for (const id of uniqueIds) {
+    await store.delete(id);
+  }
+  await tx.done;
 }
 
 export async function getFolders(): Promise<Folder[]> {
