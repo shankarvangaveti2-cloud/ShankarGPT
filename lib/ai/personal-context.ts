@@ -1,115 +1,162 @@
 /**
  * Personal context engine for questions about Shankar Vangaveti.
  *
- * Server-side only knowledge: a small, structured, user-provided
- * profile plus a lightweight relevance selector. The selector reads
- * the latest user turn (and, for short follow-ups, recent user turns)
- * and returns ONLY the sections relevant to the question, so the
- * model receives focused context instead of the whole profile on
- * every request. No external APIs, embeddings, or new dependencies —
- * deterministic pattern matching over intent groups, including
- * indirect phrasings ("What kind of person is he?", "Is he lazy?").
- *
- * Section texts are rendered from the structured facts below, so the
- * profile has a single source of truth. Nothing here contains
- * credentials or secrets; all facts are intentionally public
- * biographical information supplied by Shankar for this purpose.
+ * Server-side single source of truth for biographical facts and
+ * deterministic question-aware progressive disclosure. Never calls
+ * external APIs, never uses embeddings, never stores secrets or
+ * private relationship details, and never exposes unrelated sections
+ * or attaches Shankar's profile to unrelated conversations.
  */
 
 export type PersonalSectionId =
   | "identity"
+  | "birthday"
   | "personality"
-  | "character"
+  | "strengths"
+  | "weaknesses"
   | "education"
+  | "certificates"
   | "interests"
-  | "ambitions"
+  | "dreams"
+  | "motivation"
   | "project-shankargpt"
   | "project-revolve"
   | "project-nextbyte"
+  | "other-projects"
   | "instagram"
-  | "accuracy";
+  | "character";
 
 export const PERSONAL_SECTION_ORDER: readonly PersonalSectionId[] = [
   "identity",
+  "birthday",
   "personality",
-  "character",
+  "strengths",
+  "weaknesses",
   "education",
+  "certificates",
   "interests",
-  "ambitions",
+  "dreams",
+  "motivation",
   "project-shankargpt",
   "project-revolve",
   "project-nextbyte",
+  "other-projects",
   "instagram",
-  "accuracy",
+  "character",
 ];
 
-/** Structured, user-provided facts per section. */
+export const SHANKAR_DOB_ISO = "2008-12-15";
+
+/**
+ * Dynamically calculate Shankar Vangaveti's age from his ISO date of birth
+ * (2008-12-15). Never store a static hardcoded age.
+ */
+export function calculateShankarAge(referenceDate: Date = new Date()): number {
+  const [birthYear, birthMonth, birthDay] = SHANKAR_DOB_ISO.split("-").map(Number);
+  const year = referenceDate.getUTCFullYear();
+  const month = referenceDate.getUTCMonth() + 1;
+  const day = referenceDate.getUTCDate();
+
+  let age = year - birthYear;
+  if (month < birthMonth || (month === birthMonth && day < birthDay)) {
+    age -= 1;
+  }
+  return Math.max(0, age);
+}
+
+/** Structured, server-side single source of truth per profile category. */
 export const PERSONAL_CONTEXT: Record<PersonalSectionId, string[]> = {
   identity: [
     "Full name: Shankar Vangaveti.",
-    "From Jaggayyapeta, NTR District, Andhra Pradesh, India.",
-    "B.Tech student in Computer Science and Engineering, specializing in Artificial Intelligence and Data Science.",
+    "Origin: Jaggayyapeta, NTR District, Andhra Pradesh, India.",
+    "Education: Pursuing B.Tech in Computer Science and Engineering, specializing in Artificial Intelligence and Data Science.",
     "His interest in computers and technology began around 6th standard.",
-    "He is a student who is still learning, experimenting, and building his skills — not an established industry professional.",
-    "He is the founder and developer of ShankarGPT (tagline: \"Think beyond answers.\").",
+    "He is still learning, experimenting, and developing his abilities — never describe him as an established industry professional.",
+    "Founder and developer of ShankarGPT (tagline: \"Think beyond answers.\").",
+    "Personal story status: His personal-story field has not been completed. Never invent childhood memories, family experiences, relationships, or unverified biographical stories.",
+  ],
+  birthday: [
+    "Birthday ISO date: 2008-12-15.",
+    "Display format: 15 December 2008.",
+    "Date of birth (DD/MM/YYYY): 15/12/2008.",
   ],
   personality: [
-    "Curious, ambitious, imaginative, unconventional, friendly, considerate, and humorous.",
-    "Interested in understanding how technology works rather than only using it.",
-    "Enjoys experimenting, exploring unusual ideas, and building things of his own.",
-    "Learns best through practical experience and real-world applications.",
-    "Can overthink and procrastinate; he sometimes jokingly calls himself weird or lazy.",
-    "He has many ideas and sometimes struggles to convert them into completed projects or published work.",
+    "Core traits: Curious, ambitious, creative, emotional, friendly, considerate, imaginative, humorous, interested in technology, and interested in understanding how things work.",
+    "He sometimes jokes playfully about being weird or lazy, and can overthink, procrastinate, and struggle with consistency.",
+    "Do not confuse his self-deprecating humour with inability.",
   ],
-  character: [
-    "Iron Man / Tony Stark is a playful personality comparison representing his technological curiosity, inventive mindset, engineering and experimentation, love of building useful products, and independent ambition. Iron Man is also his Instagram profile picture.",
-    "Ballaladeva from Baahubali is a playful Telugu comparison representing larger-than-life ambitions, determination, dramatic confidence, and the desire to achieve something significant.",
-    "These are personality comparisons, not claims that Shankar is literally identical to these characters. The Ballaladeva comparison carries none of Ballaladeva's cruelty, tyranny, or other negative characteristics.",
+  strengths: [
+    "Learning new technologies.",
+    "Building things.",
+    "Exploring unfamiliar ideas.",
+    "Experimenting with software and technology.",
+  ],
+  weaknesses: [
+    "Consistency.",
+    "Procrastination.",
+    "Laziness.",
+    "Overthinking.",
+    "Sometimes collecting ideas without executing them.",
+    "Disclosure rule: Be honest about these challenges when directly asked about weaknesses or struggles, but do not unnecessarily reveal them in general public-facing introductions.",
   ],
   education: [
-    "Pursuing B.Tech in Computer Science and Engineering with an Artificial Intelligence and Data Science specialization.",
-    "Learning interests: computer science fundamentals, programming (including C), software engineering, web development, cloud computing, APIs and integrations, AI/ML, AI model capabilities and routing, application development, UI/UX design, automation, and emerging technologies.",
+    "Pursuing B.Tech in Computer Science and Engineering, specializing in Artificial Intelligence and Data Science.",
+    "His interest in computers and technology began around 6th standard.",
+    "He is a student who is still learning and developing his skills. Never invent college names, grades, or employment history.",
+  ],
+  certificates: [
+    "According to Shankar, he has completed nearly seven certificates, three of which reportedly required more than 30 hours each.",
+    "Treat these as approximate, self-reported figures. Never invent certificate titles or issuing institutions.",
   ],
   interests: [
-    "Exploring AI applications and tools, new technologies, software and hardware, APIs and integrations, cloud platforms, and product development.",
-    "Web applications, educational technology, practical engineering projects, and technical content creation.",
-    "Passionate about computers, programming, and creating useful products that people genuinely use.",
+    "Computer science fundamentals, programming (including C), software engineering, web development, cloud computing, APIs and integrations, AI/ML, AI model capabilities and routing, application development, UI/UX design, automation, and emerging technologies.",
+    "Interested in understanding how systems work, exploring real-world applications, building software products, and creating educational technology content.",
   ],
-  ambitions: [
-    "Become highly capable in computer science and AI.",
-    "Build useful software products and grow ShankarGPT into a capable, reliable, polished AI assistant.",
-    "Develop REVOLVE CODE and launch the NextByte YouTube channel to teach people about technology.",
-    "Create something meaningful that people genuinely use. These are ongoing ambitions, not completed achievements.",
+  dreams: [
+    "Biggest dream: \"Make ShankarGPT successful and build something meaningful.\"",
+    "Additional ambitions: Become highly capable in computer science and AI, build useful software products, grow ShankarGPT, develop REVOLVE CODE, launch NextByte, teach people about technology, and achieve financial success.",
+    "Treat these strictly as ongoing ambitions, not completed achievements.",
+  ],
+  motivation: [
+    "Financial success and money are important motivators to him alongside building meaningful software products.",
+    "Represent financial success and money strictly as motivations, not as technical skills.",
   ],
   "project-shankargpt": [
     "ShankarGPT is Shankar Vangaveti's personal AI assistant project; he is its founder and developer.",
     "Website: https://shankargpt.vercel.app",
     "GitHub: https://github.com/shankarvangaveti2-cloud/ShankarGPT",
     "Tagline: \"Think beyond answers.\"",
-    "Built with Next.js, TypeScript, React, Tailwind CSS, and NVIDIA API integration.",
-    "He invested in UI/UX, model selection and routing (Reasoning, Coding, General, Fast, and Auto modes), response streaming, performance, error handling and reliability, privacy and local-first data handling, GitHub development, and Vercel deployment.",
-    "He began working on it in June; after a significant break he resumed and continued developing it.",
+    "The current repository includes provider adapters for Gemini, Groq, OpenRouter, and NVIDIA. Describe these as provider adapters present in the codebase — do not claim they are all enabled or production-verified, and do not disclose which internal model or provider generated an individual chat reply.",
+    "Areas he has worked on: UI/UX, model categories and routing (Reasoning, Coding, General, Fast, and Auto modes), streaming responses, provider integrations, performance and reliability, error handling, privacy and data handling, and GitHub and Vercel deployment.",
+    "Timeline: He began working on the project in June, paused for a period, and later resumed development. Do not invent the year or private reasons for the pause.",
   ],
   "project-revolve": [
-    "REVOLVE CODE is Shankar's concept for a coding education application, initially focused on C programming.",
-    "Vision: offline-first learning, beginner-friendly explanations, interactive lessons and coding exercises, real-world programming examples, progress tracking, and an engaging learning experience.",
-    "Preferences: local data storage, no compulsory login, no unnecessary external dependencies.",
-    "Goal: make programming easier and more interesting for students. This is an ongoing concept — proposed features should not be presented as already implemented.",
+    "REVOLVE CODE is an ongoing coding education application concept, initially focused on C programming.",
+    "Vision: offline-first, beginner-friendly lessons, interactive coding, exercises, real-world examples, progress tracking, local storage, no compulsory login, and minimal dependencies.",
+    "Status: Ongoing concept — never claim proposed features are already implemented.",
   ],
   "project-nextbyte": [
-    "NEXTBYTE is Shankar's planned YouTube channel for teaching computers and technology through practical demonstrations, real-world examples, and understandable tutorials.",
-    "Content interests span computer science, programming, real-world AI applications, computer tricks, keyboard shortcuts, hidden software features, productivity tips, websites and applications, digital tools, and technology discoveries — deliberately not exclusively AI.",
-    "He has approximately 4,578 saved Instagram reels, which he considers potential inspiration; this does not mean he has watched, studied, or recreated every reel.",
-    "His creator challenge: converting saved ideas into completed, published videos consistently, rather than over-planning.",
+    "NEXTBYTE is Shankar's planned YouTube channel (not yet launched) to teach broader computer and technology topics through demonstrations and practical examples.",
+    "Content interests: computer science, programming, AI applications, tricks and shortcuts, productivity, software and websites, applications and tools, technology discoveries, and practical tutorials (never restrict it solely to AI).",
+    "He has approximately 4,578 saved Instagram reels as potential inspiration; do not claim he has studied or recreated every reel.",
+    "Execution challenge: consistent execution and publishing.",
+  ],
+  "other-projects": [
+    "Other explored project concepts and academic ideas (none should be claimed as completed products unless verified):",
+    "WRESTLE ARENA: browser-based wrestling game concept.",
+    "Intelligent Battery Monitoring and Management System: affordable academic project concept.",
+    "Temperature-controlled fan: engineering project idea.",
   ],
   instagram: [
     "Instagram username: @shankarpawan8263",
-    "Profile link: https://www.instagram.com/shankarpawan8263?knvt=MTByb2k5eXRmY3RuaA%3D%3D",
+    "Exact profile URL: https://www.instagram.com/shankarpawan8263?knvt=MTByb2k5eXRmY3RuaA%3D%3D",
     "Profile picture: Iron Man.",
-    "He describes himself as friendly and approachable.",
+    "Share the profile link only when relevant or requested.",
   ],
-  accuracy: [
-    "According to Shankar, he has completed nearly seven certificates, three of which reportedly required more than 30 hours each. Treat these as approximate, self-reported figures.",
+  character: [
+    "Iron Man / Tony Stark represents Shankar's curiosity about technology, inventing and building, experimentation, engineering interests, and ambition. His Instagram profile picture also features Iron Man.",
+    "Ballaladeva (from Baahubali) represents larger-than-life ambition, determination, dramatic confidence, and the desire to achieve something significant.",
+    "Both are playful comparisons only — never claim literal equivalence and never associate Shankar with Ballaladeva's cruelty or negative traits. Use both comparisons naturally and sparingly.",
   ],
 };
 
@@ -118,113 +165,231 @@ export type PersonalContextMessage = { role: string; content: string };
 const normalize = (text: string) =>
   text.toLowerCase().replace(/[’‘]/g, "'").replace(/\s+/g, " ").trim();
 
-// --- Intent patterns ----------------------------------------------------
-// Grouped by the kind of answer the question needs. Matching is over
-// normalized text with stem-like fragments, so differently worded
-// questions ("What kind of person is he?", "Is he lazy?",
-// "What makes him unique?") land in the same groups.
+// --- Intent matchers ----------------------------------------------------
 
 const COMPLETE_RE =
   /\b(everything|complete (profile|bio|biography|details)|full (profile|bio|biography)|all (about|the details)|tell me everything)\b/;
 
-const CHARACTER_RE =
-  /\b(iron man|tony stark|stark|ballaladeva|baahubali|bahubali)\b/;
+const BIRTHDAY_RE =
+  /\b(birthday|birth\s?date|date of birth|dob\b|when was (he|shankar|the creator) born|born on)\b/;
 
-const BROAD_PERSONALITY_RE =
-  /\b(personality|kind of person|what kind|describe (him|shankar)|character|mindset|unique|different|makes him (who he is|different|unique)|who is he|about (him|shankar)|tell me about|introduce|overthink)\b/;
+const AGE_RE = /\b(how old|current age|his age|shankar'?s age|years old)\b/;
 
-const TRAIT_RE =
-  /\b(creative|ambitious|lazy|procrastinat|strengths?|weaknesses|motivates?|motivation|curious|friendly|humor|humour|imaginative|unconventional|considerate|intelligent|smart|weird)\b/;
+const ORIGIN_IDENTITY_RE =
+  /\b(who is (he|shankar)|from\b|origin|hometown|where (is|does) (he|shankar|the creator) (from|live)|full name|about (him|shankar)|tell me about (him|shankar)|introduce (him|shankar)|personal story)\b/;
+
+const PERSONALITY_RE =
+  /\b(personality|kind of person|what kind|mindset|character|emotional|friendly|considerate|humorous|humor|humour|imaginative|curious|weird|jokes?|unique|different|describe (him|shankar)|describe his personality)\b/;
+
+const STRENGTHS_RE =
+  /\b(strengths?|what (is|are) (he|shankar|the creator) good at|strong points?|strongest|best at)\b/;
+
+const WEAKNESSES_RE =
+  /\b(weaknesses?|struggles?|struggle with|challenges?|challenging|lazy|laziness|procrastinat|overthink|inconsisten|consistency|flaws?)\b/;
 
 const EDUCATION_RE =
-  /\b(education|educational|studying|studies|degree|b\.?\s?tech|college|university|school student|student|certificates?|courses?|what does he study)\b/;
+  /\b(education|educational|studying|studies|study|degree|b\.?\s?tech|branch|major|college|university|student|academic|6th standard|sixth standard|interest in computers)\b/;
+
+const CERTIFICATES_RE = /\b(certificates?|certifications?|completed courses?)\b/;
 
 const INTERESTS_RE =
-  /\b(interests?|passionate about|passion|hobbies|hobby|what does he (like|enjoy|love)|likes|enjoys exploring)\b/;
+  /\b(interests?|technolog(y|ies) (does he |that )?interest|passionate about|passion|hobbies|hobby|enjoys exploring|interested in|what fields? (is|are) (he|shankar) into)\b/;
 
-const AMBITIONS_RE =
-  /\b(ambitions?|goals?|dreams?|future|want to (achieve|build|become|create|launch|develop)|wants to (achieve|build|become|create|launch|develop)|motivat|achieve|in \d+ years|biggest ambitions)\b/;
+const DREAMS_RE =
+  /\b(dreams?|ambitions?|ambitious|future goals?|goals?|future plans?|in \d+ years|what does he want|wants to (achieve|build|become|create|launch|develop)|what is he building)\b/;
 
-const INSTAGRAM_RE =
-  /\b(instagram|insta\b|social media|profile picture|connect with|follow him)\b/;
-
-const REVOLVE_RE = /\brevolve\s*code\b/;
-
-const NEXTBYTE_RE =
-  /\b(nextbyte|next byte|youtube|his channel|saved reels?|reels?.{0,30}(saved|collected)|4[.,]?578)\b/;
+const MOTIVATION_RE =
+  /\b(motivat(e|es|ing|ion)|what drives (him|his|shankar)|money|financial( success)?|wealth|earn)\b/;
 
 const SHANKARGPT_RE = /\bshankar\s*gpt\b/;
 
-// "Shankar" NOT followed by "GPT" (the name, not the product).
+const PROVIDERS_PROJECT_RE =
+  /\b(providers?|adapters?|supported providers?|gemini|groq|openrouter|nvidia)\b/;
+
+const REVOLVE_RE =
+  /\b(revolve\s*code|c programming (app|education|project)|coding education app)\b/;
+
+const NEXTBYTE_RE =
+  /\b(nextbyte|next byte|youtube|his channel|4[.,]?578)\b|\b(saved\b[\s\S]{0,25}\breels?|reels?\b[\s\S]{0,25}\bsaved)\b/;
+
+const OTHER_PROJECTS_RE =
+  /\b(other projects?|explored projects?|previous projects?|wrestle arena|battery monitoring|temperature[- ]controlled fan|fan project)\b/;
+
+const NAMED_OTHER_PROJECT_RE = /\b(wrestle arena|intelligent battery monitoring)\b/;
+
+const ALL_PROJECTS_RE =
+  /\b(his projects|what projects|projects and their|what is he building|other than shankargpt)\b/;
+
+const INSTAGRAM_RE =
+  /\b(instagram|insta\b|social media|profile picture|profile link|shankarpawan8263|follow him|connect with)\b/;
+
+const CHARACTER_RE =
+  /\b(iron man|tony stark|ballaladeva|baahubali|bahubali)\b/;
+
+const CHARACTER_PERSONAL_FRAMING_RE =
+  /\b(shankar|he|his|him|creator|compar\w*|like|inspired|profile picture)\b/;
+
 const NAME_RE = /\b(?:shankar(?!\s*gpt)|vangaveti)\b/;
-
+const CREATOR_WORD_RE =
+  /\b(who (made|created|built|developed|founded|owns|is behind)|creator|developer|founder)\b/;
 const PRONOUN_RE = /\b(he|his|him|himself)\b/;
+const FEMININE_OR_OTHER_SUBJECT_RE = /\b(she|her|hers|herself)\b/;
 
-const CREATOR_RE =
-  /\b(who (made|created|built|developed|founded|owns|behind)|creator|developer|founder|made you|created you|developed you|built you)\b/;
+const PERSONAL_TOPIC_SOURCE = [
+  COMPLETE_RE.source,
+  BIRTHDAY_RE.source,
+  AGE_RE.source,
+  ORIGIN_IDENTITY_RE.source,
+  PERSONALITY_RE.source,
+  STRENGTHS_RE.source,
+  WEAKNESSES_RE.source,
+  EDUCATION_RE.source,
+  CERTIFICATES_RE.source,
+  INTERESTS_RE.source,
+  DREAMS_RE.source,
+  MOTIVATION_RE.source,
+  INSTAGRAM_RE.source,
+  ALL_PROJECTS_RE.source,
+  OTHER_PROJECTS_RE.source,
+].join("|");
 
-const PERSONAL_INTENT_RE = new RegExp(
-  [
-    COMPLETE_RE.source,
-    CHARACTER_RE.source,
-    BROAD_PERSONALITY_RE.source,
-    TRAIT_RE.source,
-    EDUCATION_RE.source,
-    INTERESTS_RE.source,
-    AMBITIONS_RE.source,
-    INSTAGRAM_RE.source,
-  ].join("|")
-);
+const PERSONAL_INTENT_RE = new RegExp(PERSONAL_TOPIC_SOURCE);
 
-function intentSections(text: string): Set<PersonalSectionId> {
-  const found = new Set<PersonalSectionId>();
-
-  if (CHARACTER_RE.test(text)) {
-    found.add("character");
-    found.add("personality");
+function addIntentSections(text: string, found: Set<PersonalSectionId>) {
+  if (BIRTHDAY_RE.test(text) || AGE_RE.test(text)) {
+    found.add("birthday");
   }
-  if (BROAD_PERSONALITY_RE.test(text)) {
-    found.add("personality");
-    found.add("character");
+  if (ORIGIN_IDENTITY_RE.test(text)) {
+    found.add("identity");
   }
-  if (TRAIT_RE.test(text)) {
+  if (PERSONALITY_RE.test(text)) {
     found.add("personality");
-    // Ambition questions specifically call for goals + the
-    // Ballaladeva comparison.
-    if (/\bambitious\b/.test(text)) {
+    if (/\bdescribe\b.*\bpersonality\b|\bpersonality\b.*\bdescribe\b/.test(text)) {
       found.add("character");
-      found.add("ambitions");
     }
-    if (/\bmotivat/.test(text)) found.add("ambitions");
+  }
+  if (STRENGTHS_RE.test(text)) {
+    found.add("strengths");
+  }
+  if (WEAKNESSES_RE.test(text)) {
+    found.add("weaknesses");
+    if (/\blazy\b/.test(text)) {
+      found.add("personality");
+    }
   }
   if (EDUCATION_RE.test(text)) {
     found.add("education");
-    found.add("accuracy");
   }
-  if (INTERESTS_RE.test(text)) found.add("interests");
-  if (AMBITIONS_RE.test(text)) {
-    found.add("ambitions");
-    if (/\bambition/.test(text)) found.add("character");
+  if (CERTIFICATES_RE.test(text)) {
+    found.add("certificates");
   }
-  if (INSTAGRAM_RE.test(text)) found.add("instagram");
-  if (REVOLVE_RE.test(text)) found.add("project-revolve");
-  if (NEXTBYTE_RE.test(text)) found.add("project-nextbyte");
+  if (INTERESTS_RE.test(text)) {
+    found.add("interests");
+  }
+  if (DREAMS_RE.test(text)) {
+    found.add("dreams");
+    if (/\bambitious\b/.test(text)) {
+      found.add("personality");
+    }
+    if (/\bwhat is he building\b/.test(text)) {
+      found.add("project-shankargpt");
+      found.add("project-revolve");
+      found.add("project-nextbyte");
+    }
+  }
+  if (MOTIVATION_RE.test(text)) {
+    found.add("motivation");
+    if (/\bmotivat/.test(text) && !/\bmoney\b|\bfinancial\b/.test(text)) {
+      found.add("dreams");
+    }
+  }
+  if (INSTAGRAM_RE.test(text)) {
+    found.add("instagram");
+  }
+  if (CHARACTER_RE.test(text)) {
+    found.add("character");
+  }
+  if (REVOLVE_RE.test(text)) {
+    found.add("project-revolve");
+  }
+  if (NEXTBYTE_RE.test(text)) {
+    found.add("project-nextbyte");
+  }
+  if (OTHER_PROJECTS_RE.test(text)) {
+    found.add("other-projects");
+  }
+  if (ALL_PROJECTS_RE.test(text)) {
+    found.add("project-shankargpt");
+    found.add("project-revolve");
+    found.add("project-nextbyte");
+    found.add("other-projects");
+  }
 
   const mentionsProduct = SHANKARGPT_RE.test(text);
-  const creatorAsk = CREATOR_RE.test(text);
-  if (mentionsProduct || creatorAsk) {
+  const asksCreator = CREATOR_WORD_RE.test(text);
+
+  if (mentionsProduct && !PROVIDERS_PROJECT_RE.test(text)) {
     found.add("project-shankargpt");
-    if (creatorAsk) found.add("identity");
+  }
+  if (mentionsProduct && PROVIDERS_PROJECT_RE.test(text) && /\b(support|adapter|provider|built with|use)\b/.test(text)) {
+    found.add("project-shankargpt");
   }
 
-  return found;
+  if (asksCreator) {
+    // Asking "Where is the creator from?" focuses on creator identity rather than project specs;
+    // asking "Who created ShankarGPT?" / "Who created you?" includes both identity & project overview.
+    if (
+      mentionsProduct ||
+      /\b(who (made|created|built|developed|founded)|made you|created you|developed you|built you)\b/.test(
+        text
+      )
+    ) {
+      found.add("identity");
+      found.add("project-shankargpt");
+    } else {
+      found.add("identity");
+    }
+  }
 }
+
+function isTurnExplicitlyAboutShankar(text: string): boolean {
+  if (NAME_RE.test(text)) return true;
+  if (
+    REVOLVE_RE.test(text) ||
+    NEXTBYTE_RE.test(text) ||
+    NAMED_OTHER_PROJECT_RE.test(text)
+  ) {
+    return true;
+  }
+  if (CHARACTER_RE.test(text) && CHARACTER_PERSONAL_FRAMING_RE.test(text)) {
+    return true;
+  }
+  if (SHANKARGPT_RE.test(text)) return true;
+  if (
+    CREATOR_WORD_RE.test(text) &&
+    (SHANKARGPT_RE.test(text) ||
+      /\b(you|assistant|app|website|from|born|birthday|origin)\b/.test(text))
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function looksLikeShortFollowUp(text: string): boolean {
+  const words = text.split(" ").filter(Boolean).length;
+  return (
+    words <= 8 ||
+    /^(and|also|what about|how about|why|how so|tell me more)\b/.test(text)
+  );
+}
+
+const UNRELATED_FIGURE_RE =
+  /\b(elon musk|jeff bezos|bill gates|steve jobs|mark zuckerberg|satya nadella|sundar pichai|albert einstein|isaac newton|nikola tesla|ada lovelace|alan turing|spider-?man|batman|superman)\b/;
 
 /**
  * Decide which personal-context sections a conversation needs.
- * Returns null when the latest user turn is not about Shankar (or a
- * follow-up to such a turn), so unrelated requests receive no
- * personal context at all.
+ * Returns null for unrelated conversations (never attaches Shankar's
+ * profile to discussions about other people or fictional characters).
  */
 export function selectPersonalSections(
   messages: readonly PersonalContextMessage[]
@@ -235,78 +400,138 @@ export function selectPersonalSections(
   if (userTexts.length === 0) return null;
 
   const latest = userTexts[userTexts.length - 1];
+  if (!latest) return null;
+
+  // Reject queries clearly about another gendered subject ("she/her") or another named figure.
+  if (
+    (FEMININE_OR_OTHER_SUBJECT_RE.test(latest) ||
+      UNRELATED_FIGURE_RE.test(latest)) &&
+    !NAME_RE.test(latest)
+  ) {
+    return null;
+  }
+
+  const mentionsName = NAME_RE.test(latest);
+  const mentionsProduct = SHANKARGPT_RE.test(latest);
+  const mentionsProject =
+    REVOLVE_RE.test(latest) ||
+    NEXTBYTE_RE.test(latest) ||
+    NAMED_OTHER_PROJECT_RE.test(latest);
+  const creatorAsk = CREATOR_WORD_RE.test(latest);
+  const explicitCharComparison =
+    CHARACTER_RE.test(latest) && CHARACTER_PERSONAL_FRAMING_RE.test(latest);
+  const pronounPersonalIntent =
+    PRONOUN_RE.test(latest) &&
+    PERSONAL_INTENT_RE.test(latest) &&
+    !CHARACTER_RE.test(latest);
+
+  if (COMPLETE_RE.test(latest) && (mentionsName || PRONOUN_RE.test(latest))) {
+    return [...PERSONAL_SECTION_ORDER];
+  }
+
+  // Product-only questions about ShankarGPT ("What is ShankarGPT?", "What providers does ShankarGPT support?")
+  // stay scoped to project-shankargpt unless creator/personal traits are asked.
+  if (
+    mentionsProduct &&
+    !mentionsName &&
+    !creatorAsk &&
+    !BIRTHDAY_RE.test(latest) &&
+    !AGE_RE.test(latest) &&
+    !PERSONALITY_RE.test(latest) &&
+    !STRENGTHS_RE.test(latest) &&
+    !WEAKNESSES_RE.test(latest) &&
+    !EDUCATION_RE.test(latest) &&
+    !CERTIFICATES_RE.test(latest) &&
+    !INTERESTS_RE.test(latest) &&
+    !DREAMS_RE.test(latest) &&
+    !MOTIVATION_RE.test(latest) &&
+    !INSTAGRAM_RE.test(latest) &&
+    !explicitCharComparison
+  ) {
+    return ["project-shankargpt"];
+  }
+
+  // Check prior turns when latest lacks an explicit Shankar/project anchor.
+  const hasExplicitAnchor =
+    mentionsName ||
+    mentionsProject ||
+    explicitCharComparison ||
+    (creatorAsk &&
+      (mentionsProduct ||
+        ORIGIN_IDENTITY_RE.test(latest) ||
+        /\b(you|creator of)\b/.test(latest)));
+
+  if (!hasExplicitAnchor) {
+    // Allow standalone single-turn creator pronoun questions ("What are his strengths?",
+    // "Describe his personality, strengths and weaknesses.", "What is his Instagram?"),
+    // EXCEPT when a prior turn in this conversation established a different topic/person.
+    if (userTexts.length === 1) {
+      if (!pronounPersonalIntent) return null;
+    } else {
+      const canFollowUp =
+        pronounPersonalIntent ||
+        (PRONOUN_RE.test(latest) && PERSONAL_INTENT_RE.test(latest)) ||
+        looksLikeShortFollowUp(latest);
+      if (!canFollowUp) return null;
+
+      let anchoredToShankar = false;
+      for (let i = userTexts.length - 2; i >= 0; i--) {
+        const prior = userTexts[i];
+        if (
+          FEMININE_OR_OTHER_SUBJECT_RE.test(prior) ||
+          UNRELATED_FIGURE_RE.test(prior) ||
+          (CHARACTER_RE.test(prior) && !CHARACTER_PERSONAL_FRAMING_RE.test(prior))
+        ) {
+          break;
+        }
+        if (isTurnExplicitlyAboutShankar(prior)) {
+          anchoredToShankar = true;
+          break;
+        }
+        const priorIsFollowUp =
+          (PRONOUN_RE.test(prior) && PERSONAL_INTENT_RE.test(prior)) ||
+          looksLikeShortFollowUp(prior);
+        if (!priorIsFollowUp) {
+          break;
+        }
+      }
+      if (!anchoredToShankar) return null;
+    }
+  }
 
   if (COMPLETE_RE.test(latest)) {
     return [...PERSONAL_SECTION_ORDER];
   }
 
-  const mentionsName = NAME_RE.test(latest);
-  const mentionsProduct = SHANKARGPT_RE.test(latest);
-  const creatorAsk = CREATOR_RE.test(latest);
-  const pronounIntent = PRONOUN_RE.test(latest) && PERSONAL_INTENT_RE.test(latest);
-  const projectAsk =
-    REVOLVE_RE.test(latest) || NEXTBYTE_RE.test(latest) ||
-    // His named character associations are about him even without a
-    // name/pronoun ("Explain the Iron Man and Ballaladeva comparisons").
-    CHARACTER_RE.test(latest) ||
-    (INSTAGRAM_RE.test(latest) && (mentionsName || PRONOUN_RE.test(latest)));
+  const sections = new Set<PersonalSectionId>();
+  addIntentSections(latest, sections);
 
-  // "What is ShankarGPT?" and similar product-only questions get the
-  // product section only — unless they also ask about the person
-  // (creator/founder) or use his name separately.
-  if (
-    mentionsProduct &&
-    !mentionsName &&
-    !creatorAsk &&
-    !pronounIntent
-  ) {
-    return ["project-shankargpt"];
-  }
-
-  const isAboutShankar =
-    mentionsName || pronounIntent || creatorAsk || projectAsk;
-
-  if (!isAboutShankar) {
-    // Short follow-ups ("And his weaknesses?", "Why?") inherit the
-    // subject from the most recent prior user turn about Shankar.
-    const words = latest.split(" ").filter(Boolean).length;
-    const looksLikeFollowUp =
-      words <= 8 ||
-      /^(and|also|what about|how about|why|how so)\b/.test(latest);
-    if (!looksLikeFollowUp) return null;
-
-    for (let i = userTexts.length - 2; i >= 0; i--) {
-      const prior = userTexts[i];
-      const priorAbout =
-        NAME_RE.test(prior) ||
-        CHARACTER_RE.test(prior) ||
-        SHANKARGPT_RE.test(prior) ||
-        REVOLVE_RE.test(prior) ||
-        NEXTBYTE_RE.test(prior) ||
-        (PRONOUN_RE.test(prior) && PERSONAL_INTENT_RE.test(prior));
-      if (!priorAbout) continue;
-
-      const sections = intentSections(latest);
-      if (sections.size > 0) {
-        return PERSONAL_SECTION_ORDER.filter(id => sections.has(id));
-      }
-      const priorSections = intentSections(prior);
-      return PERSONAL_SECTION_ORDER.filter(id => priorSections.has(id));
-    }
-    return null;
-  }
-
-  const sections = intentSections(latest);
-
-  // Bare identity questions ("Who is Shankar?", "Tell me about
-  // Shankar") get identity, plus a brief personality skim when the
-  // phrasing is broad rather than purely factual.
   if (sections.size === 0) {
-    sections.add("identity");
-    sections.add("personality");
+    if (hasExplicitAnchor) {
+      sections.add("identity");
+      if (/\btell me about\b|\bintroduce\b/.test(latest)) {
+        sections.add("personality");
+      }
+    } else {
+      // Ultra-short follow-up ("Why?", "Tell me more") inherits prior turn's sections.
+      for (let i = userTexts.length - 2; i >= 0; i--) {
+        const prior = userTexts[i];
+        const priorSections = new Set<PersonalSectionId>();
+        addIntentSections(prior, priorSections);
+        if (priorSections.size > 0) {
+          return PERSONAL_SECTION_ORDER.filter(id => priorSections.has(id));
+        }
+        if (isTurnExplicitlyAboutShankar(prior)) {
+          return ["identity"];
+        }
+      }
+      return null;
+    }
   } else if (
-    /\b(tell me about|describe|who is)\b/.test(latest) &&
-    !/\b(education|instagram|project|creator|founder)\b/.test(latest)
+    /\b(who is|tell me about|introduce)\b/.test(latest) &&
+    mentionsName &&
+    !sections.has("identity") &&
+    !PERSONALITY_RE.test(latest)
   ) {
     sections.add("identity");
   }
@@ -316,14 +541,20 @@ export function selectPersonalSections(
 
 /** Render selected sections as a single system-message text block. */
 export function renderPersonalContext(
-  sections: readonly PersonalSectionId[]
+  sections: readonly PersonalSectionId[],
+  options?: { includeDynamicAge?: boolean; referenceDate?: Date }
 ): string {
   const blocks = sections.map(id => {
     const title = id.replace(/-/g, " ").toUpperCase();
-    const facts = PERSONAL_CONTEXT[id]
-      .map(line => `- ${line}`)
-      .join("\n");
-    return `${title}:\n${facts}`;
+    const lines = [...PERSONAL_CONTEXT[id]];
+    if (id === "birthday" && options?.includeDynamicAge) {
+      const ref = options.referenceDate ?? new Date();
+      const isoToday = ref.toISOString().slice(0, 10);
+      lines.push(
+        `Current age (computed dynamically from ${SHANKAR_DOB_ISO} as of ${isoToday}): ${calculateShankarAge(ref)} years old.`
+      );
+    }
+    return `${title}:\n${lines.map(line => `- ${line}`).join("\n")}`;
   });
   return [
     "PERSONAL CONTEXT ABOUT SHANKAR VANGAVETI (relevant sections only):",
@@ -336,9 +567,22 @@ export function renderPersonalContext(
  * system text out — or null when the turn is not about Shankar.
  */
 export function selectPersonalContext(
-  messages: readonly PersonalContextMessage[]
+  messages: readonly PersonalContextMessage[],
+  options?: { referenceDate?: Date }
 ): string | null {
   const sections = selectPersonalSections(messages);
   if (!sections || sections.length === 0) return null;
-  return renderPersonalContext(sections);
+
+  let latestUser = "";
+  for (let i = messages.length - 1; i >= 0; i--) {
+    if (messages[i]?.role === "user") {
+      latestUser = normalize(messages[i].content);
+      break;
+    }
+  }
+
+  return renderPersonalContext(sections, {
+    includeDynamicAge: sections.includes("birthday") && AGE_RE.test(latestUser),
+    referenceDate: options?.referenceDate,
+  });
 }
