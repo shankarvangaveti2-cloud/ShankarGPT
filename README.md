@@ -1,143 +1,135 @@
 # ShankarGPT — Think beyond answers
 
-A local-first AI assistant with server-side third-party AI inference. No login, no Supabase, no Firebase, and no external conversation database.
+A local-first AI assistant powered by a strict **₹0 zero-cost, multi-provider server-side inference router**. No user login, no Supabase, no Firebase, and no external conversation database.
 
-**Rebrand note:** ShankarGPT replaces the former KOPPUGPT brand in the UI, page metadata, and assistant identity. The UI is provider-neutral: no vendor name, model ID, upstream endpoint, or server configuration detail is shown to users, and the assistant never names the model that served a reply. The five user-facing modes are named Shankar Auto, Shankar Reasoning, Shankar Coding, Shankar General, and Shankar Fast. Existing user data is untouched by design: the IndexedDB database name (`koppugpt-local`), localStorage keys (`koppugpt-theme`, `koppugpt-model`), `KOPPUGPT_*` environment variables, and internal structured-log names (`koppugpt_chat_timing`, `koppugpt_rate_limit_*`) deliberately keep their previous names for compatibility and operational continuity. The production domain and the GitHub repository name are also unchanged. Version-1 export files created before the rebrand import normally; new exports are downloaded as `shankargpt-export.json`.
+**Product & Privacy Notes:** ShankarGPT keeps the UI strictly provider-neutral — no upstream provider name, raw API model ID, or server credential detail is displayed in ordinary chat messages, and the assistant never names the model that served a reply. The five user-facing modes are **Shankar Auto**, **Shankar Reasoning**, **Shankar Coding**, **Shankar General**, and **Shankar Fast**. Existing user data is untouched by design: IndexedDB (`koppugpt-local`), localStorage keys (`koppugpt-theme`, `koppugpt-model`), and legacy compatibility variables keep their existing storage keys. Version-1 export files import normally, and new exports download as `shankargpt-export.json`.
+
+---
 
 ## Requirements
-- Node.js 20.9+ (recommended)
-- An NVIDIA API key from NVIDIA's developer platform
+- **Node.js 20.9+** (Node 22 recommended; tests use `--experimental-strip-types`)
+- **At least one free-tier server-side API key** (zero billing required):
+  - **Google AI Studio (`GEMINI_API_KEY`)** — Free Tier project (without Google Cloud Billing attached)
+  - **Groq (`GROQ_API_KEY`)** — Free Plan organization
+  - **OpenRouter (`OPENROUTER_API_KEY`)** — `:free` endpoints only (`provider.allow_fallbacks: false`)
 
-## Run locally
-1. Clone the repository and open it in your editor.
-2. Install dependencies:
+---
+
+## Multi-Provider Zero-Cost Architecture
+
+Requests from `app/page.tsx` post only `{ model, messages }` to [`POST /api/chat`](app/api/chat/route.ts), which executes a layered server-side pipeline under `lib/ai/`:
+
+- **`lib/ai/config.ts`**: Server-only environment flags (`SHANKARGPT_ZERO_COST_MODE=true` fail-closed default, `ENABLE_GEMINI`, `ENABLE_GROQ`, `ENABLE_OPENROUTER`, `ENABLE_NVIDIA_BACKUP=false`) and SSRF-safe endpoint validation (`resolveSafeProviderBaseUrl` permitting only official HTTPS provider hosts or explicit loopback URLs for local tests).
+- **`lib/ai/model-registry.ts`**: Verified model catalog (`VERIFIED_MODEL_REGISTRY`) recording exact IDs, verified `$0/$0` pricing, context windows, output token ceilings, conservative free-tier quotas, and `mapThinkingEffortParams()` translation.
+- **`lib/ai/router.ts`**: Deterministic intent classifier (`classifyAutoRequest`) and priority-ordered candidate fallback chains (`CATEGORY_PROVIDER_CHAINS`) for each mode.
+- **`lib/ai/zero-cost-guard.ts`**: Mandatory fail-closed authorization gate (`authorizeZeroCostRequest`) validating 9 conditions before every primary or fallback outbound request (global zero-cost mode, provider enabled, server API key, safe HTTPS/loopback endpoint, allowlisted & available model, OpenRouter `:free` suffix invariant, `$0` prompt/completion pricing, zero paid add-ons/grounding, token ceiling, free account tier, and quota reservation).
+- **`lib/ai/quota-manager.ts`**: Conservative per-provider quota tracker enforcing `RPM`, `RPD`, `TPM`, `TPD`, `maxConcurrent`, `markExhausted` (429 quota cooldowns), and `markAuthBlocked` (401/402/403 auth cooldowns kept separate from `429`). Uses atomic Upstash Redis Lua enforcement when `UPSTASH_REDIS_REST_URL` / `UPSTASH_REDIS_REST_TOKEN` are set, with per-instance in-memory fallback.
+- **`lib/ai/providers/`**: Dedicated OpenAI-compatible SSE adapters for `gemini.ts`, `groq.ts`, `openrouter.ts`, and preserved disabled backup `nvidia.ts` (`provider-registry.ts`).
+- **`lib/ai/models.ts`**: Compatibility facade exposing primary mode metadata, response attribution headers, and benchmark candidates.
+
+---
+
+## Verified Modes & Model Routing
+
+Models were verified on `2026-12-30` against Google AI Studio docs, Groq Free Plan rate limits, and the live OpenRouter `/api/v1/models` catalog:
+
+| Mode | Default Thinking Effort | Output Ceiling | Primary Provider & Model | Verified Free-Tier Fallbacks |
+|---|---|---|---|---|
+| **Shankar Auto** (default) | Per routed category | Per category | Deterministic classifier (`classifyAutoRequest`) | Same category chain |
+| **Shankar Reasoning** | `MAXIMUM` | `8192` | `gemini` — `gemini-helium` | `groq:openai/gpt-oss-120b` → `openrouter:nvidia/nemotron-3-ultra-550b-a55b:free` |
+| **Shankar Coding** | `HIGH` | `8192` | `groq` — `openai/gpt-oss-120b` | `groq:qwen/qwen3.8-27b` → `gemini:gemini-helium` → `openrouter:z-ai/glm-5.3:free` |
+| **Shankar General** | `MEDIUM` | `4096` | `gemini` — `gemini-helium` | `gemini:gemini-3.8-flash` → `openrouter:google/gemma-4-31b-it:free` → `openrouter:z-ai/glm-5.3:free` → `groq:openai/gpt-oss-120b` |
+| **Shankar Fast** | `LOW` | `2048` | `groq` — `openai/gpt-oss-20b` | `gemini:gemini-3.5-flash-lite` → `openrouter:nvidia/nemotron-3.5-lightning:free` |
+
+Paid models (such as `gemini-4-carbon`, `gemini-4-neon`, dynamic `openrouter/free`, and trial-tier NVIDIA NIM backup models) are marked unavailable and rejected by `authorizeZeroCostRequest` under `SHANKARGPT_ZERO_COST_MODE=true`.
+
+### Thinking-Effort Translation (`mapThinkingEffortParams`)
+- **Gemini `gemini-helium`**: `reasoning_effort` (`minimal` / `medium` / `high` / `xhigh`), Search/Maps grounding disabled.
+- **Gemini `gemini-3.8-flash` & `gemini-3.5-flash-lite`**: `reasoning_effort` (`low` / `medium` / `high`).
+- **Groq `openai/gpt-oss-120b` & `20b`**: `reasoning_effort` (`low` / `medium` / `high`) + `include_reasoning: false`.
+- **Groq `qwen/qwen3.8-27b`**: `reasoning_effort` (`none` / `medium` / `high`) + `reasoning_format: "hidden"`.
+- **OpenRouter `:free`**: `reasoning: { effort, exclude: true }` (or toggle `{ enabled, exclude: true }` where `reasoning_effort` is unsupported) + `provider: { allow_fallbacks: false }`.
+
+---
+
+## Run Locally
+
+1. Clone the repository and install dependencies:
 
    ```bash
    npm install
    ```
 
-3. Copy `.env.example` to `.env.local`.
-4. Add your NVIDIA key to `.env.local`:
+2. Copy `.env.example` to `.env.local` and add one or more free-tier keys (never commit `.env.local`):
 
    ```env
-   NVIDIA_API_KEY=your_key_here
+   SHANKARGPT_ZERO_COST_MODE=true
+   GEMINI_API_KEY=your_gemini_key_here
+   GROQ_API_KEY=your_groq_key_here
+   OPENROUTER_API_KEY=your_openrouter_key_here
+   ENABLE_NVIDIA_BACKUP=false
    ```
 
-5. Start the app:
+3. Start the development server:
 
    ```bash
    npm run dev
    ```
 
-6. Open http://localhost:3000
+4. Open `http://localhost:3000` (check `GET /api/health` for non-secret readiness booleans).
 
-Never commit `.env.local`. The key is read only by server-side route handlers.
+### Key Environment Variables (Server-Side Only)
 
-## Models
+| Variable | Default | Purpose |
+|---|---|---|
+| `SHANKARGPT_ZERO_COST_MODE` | `true` | Fail-closed ₹0 protection gate; refuses non-free/unverified models |
+| `GEMINI_API_KEY` | — | Google AI Studio Free Tier key |
+| `GROQ_API_KEY` | — | Groq Free Plan key |
+| `OPENROUTER_API_KEY` | — | OpenRouter key (`:free` models only) |
+| `NVIDIA_API_KEY` | — | Optional backup key (not used when `ENABLE_NVIDIA_BACKUP=false`) |
+| `ENABLE_GEMINI` / `ENABLE_GROQ` / `ENABLE_OPENROUTER` | `true` | Per-provider enable switches |
+| `ENABLE_NVIDIA_BACKUP` | `false` | Keeps legacy NVIDIA adapter disabled by default |
+| `GEMINI_ACCOUNT_TIER` / `GROQ_ACCOUNT_TIER` / `OPENROUTER_ACCOUNT_TIER` | `free` (implicit) | Fails closed if explicitly set to a non-free tier |
+| `SHANKARGPT_<PROVIDER>_RPM_LIMIT` / `_RPD_LIMIT` / `_TPM_LIMIT` / `_TPD_LIMIT` / `_MAX_CONCURRENT` | Conservative defaults | Override per-provider quota ceilings |
+| `UPSTASH_REDIS_REST_URL` / `UPSTASH_REDIS_REST_TOKEN` | — | Shared Redis rate limiting & quota enforcement across Vercel instances |
 
-The UI offers five modes. **Auto is the default for new users**: the client sends only the requested mode, and the server resolves it to an allowlisted NVIDIA model ID (`lib/ai/models.ts`). Manual categories are always honoured exactly; Auto is routed deterministically server-side (`classifyAutoRequest` in `lib/ai/models.ts`) using intent-based precedence, not bare keywords: (1) structural coding evidence (code fences, stack traces, compiler errors, file references) and coding intent (fix/debug/implement/... a code object) -> Coding; (2) strong math/logic evidence (prove, derivative, integral, solve-for), difficult-analysis phrasing (trade-offs, root cause, compare-and-contrast, system design), or a math/statistics topic combined with an explicit problem cue -> Reasoning — a bare topical word such as "probability" in "What is probability?" stays General; (3) single-step arithmetic and very simple short questions -> Fast; (4) multi-operation arithmetic/calculations -> Reasoning; (5) everything else -> General. So "Find the derivative of function x squared" routes to Reasoning (mathematical `function` is not code intent), "What is 2 + 2?" routes to Fast, and "Write an essay about technology" routes to General. Short follow-ups inherit recent user context. No extra LLM call is made for classification. An existing saved manual preference is preserved; only users with no saved preference get Auto. Model IDs were verified against NVIDIA's catalog/API references on 2026-12-25:
+See [`.env.example`](.env.example) for the complete documented variable list including optional allowlisted model overrides, phased timeouts, and `KOPPUGPT_EARLY_STREAM`.
 
-| Mode | NVIDIA model ID | Display name | Max output tokens |
-|---|---|---|---|
-| Shankar Auto (default) | routed per request (see above) | picks the best mode automatically | per routed category |
-| Shankar Reasoning | `moonshotai/kimi-k3.1-pro` | Kimi K3.1 Pro | 8192 |
-| Shankar Coding | `z-ai/glm-5.3-flash` | GLM-5.3-Flash | 8192 |
-| Shankar General | `qwen/qwen4-35b-a3b` | Qwen4-35B-A3B | 4096 |
-| Shankar Fast | `nvidia/nemotron-3.5-lightning-30b-a3b` | Nemotron 3.5 Lightning 30B A3B | 2048 |
+---
 
-Output caps are per-category ceilings (reasoning tokens count against them on thinking models); total generation time is additionally bounded by phased upstream timeouts (180s awaiting response headers / 120s idle between chunks / 300s overall by default, overridable via `KOPPUGPT_UPSTREAM_HEADERS_TIMEOUT_MS` / `KOPPUGPT_UPSTREAM_IDLE_TIMEOUT_MS` / `KOPPUGPT_UPSTREAM_OVERALL_TIMEOUT_MS`) and by the Stop button.
+## Streaming, Failover & Error Handling
 
-Generation parameters are set explicitly per model in `lib/ai/models.ts` because provider defaults differ: GLM-5.3-Flash defaults to maximum `reasoning_effort` (we request `high`, plus NVIDIA-recommended `clear_thinking`), Kimi defaults to `low` (we request `high` for the Reasoning category and enable `stream_options.include_usage` for token counts), Nemotron's `reasoning_budget` defaults to 16384 (capped at 1024 for the Fast category), and Qwen4 runs its documented `enable_thinking` default unchanged. These are production defaults; an operator can A/B a setting or roll it back without a code change via the optional per-category overrides `KOPPUGPT_<CATEGORY>_REASONING_EFFORT`, `KOPPUGPT_<CATEGORY>_REASONING_BUDGET`, and `KOPPUGPT_<CATEGORY>_MAX_TOKENS` (only documented parameters are accepted; invalid values are ignored). Model IDs are never overridable.
+- **Pre-content failover safety:** Fallback across providers/models happens **strictly before the first visible content token commits** (`Auto` buffers reasoning-only chunks up to `512 KB`). Once visible content begins streaming, partial outputs from different providers are never concatenated.
+- **Transient retries vs. provider switches:** A `5xx` or connect failure runs at most one short jittered retry (`~200–370 ms`) on the same candidate before failing over. Retrying the *same* model does not mark `fallbackUsed=true`. HTTP `429` marks only that provider exhausted (`markExhausted`) and fails over immediately to the next provider; HTTP `401/402/403` calls `markAuthBlocked` and returns `503` (never false `429`) if all providers fail.
+- **Phased timeouts & cancellation:** `180 s` headers timeout, `120 s` idle stream timeout, `300 s` overall request deadline, and immediate `AbortController` cleanup when the client stops generation.
+- **Structured timing logs:** `koppugpt_chat_timing` emits operational timing & telemetry (`provider`, `zeroCostVerified`, `modelId`, `thinkingEffort`, phase timings) without logging prompts, upstream error bodies, or API keys.
 
-### Streaming and performance
+---
 
-The request pipeline is deliberately lean: rate limiting, body parsing/validation, personal-context selection, and model resolution all run in a few milliseconds (measured `backendOverheadMs` p50 ≈ 1–3 ms against a local mock upstream; provider latency dominates end-to-end time). Streaming has two commit policies:
-
-- **Auto (default):** the upstream stream is buffered until the first *visible* content (`delta.content`). Reasoning-only bytes never commit an attempt, which is what makes the single disclosed pre-content fallback safe. Response headers therefore arrive when the answer starts, not when the provider starts thinking.
-- **Manual (default `KOPPUGPT_EARLY_STREAM=manual`):** there is no fallback to protect, so the response commits as soon as upstream headers arrive and chunks are forwarded immediately. Measured locally with a 900 ms reasoning prefix: response headers at ~50 ms vs ~909 ms with the buffered policy, while first visible content is unchanged (~903 ms) because that is provider reasoning time. Set `KOPPUGPT_EARLY_STREAM=all` to early-commit Auto too (sacrifices the pre-content fallback) or `off` to restore buffering everywhere.
-
-The client already batches streamed renders (80 ms, widened to 200 ms for long answers) and memoizes historical message rows, so token chunks do not re-render the transcript; the first visible content is flushed immediately. The per-request timing log separates application overhead (`rateLimitMs`, `bodyReadMs`, `parseMs`, `routeMs`, `contextMs`, `backendOverheadMs`, `firstByteForwardedMs`) from provider latency (`upstreamResponseMs`, `firstChunkMs`, `firstContentMs`) so the two are never confused.
-
-There is no environment-variable model setting. **Manual modes never fall back**: if the resolved mode is unavailable, the chat shows a neutral error without exposing the internal model ID. **Auto mode has exactly one controlled fallback**: the server buffers the upstream stream until the first *visible* content (`delta.content`; reasoning-only deltas never commit an attempt). If the primary fails before any visible content reaches the client - connection failure, upstream 404/5xx, empty/reasoning-only stream end, or the Auto first-content budget expiring - the buffered attempt is discarded and retried once with the fallback category (`AUTO_FALLBACK_CATEGORY` in `lib/ai/models.ts`). Never for auth failures (401/403), invalid requests, client cancellation, overall-deadline expiry, or upstream 429 (a 429 is an account-wide limit; another model request would just burn provider quota, so the client gets a clear 429). Never after visible content, never in a loop, and both attempts share one 300s overall deadline. The fallback is disclosed in response headers (`x-shankargpt-fallback-used`, `x-shankargpt-fallback-from-model-id`) and in the timing logs (`attemptedModelIds`, `fallbackUsed`), and is stored as internal message metadata (not shown in the chat UI).
-
-Auto also has a **first-visible-content budget**: GLM-5.3-Flash (production first content once took ~112s) gets 20s by default (`firstContentBudgetMs` in `lib/ai/models.ts`, overridable for all Auto models via `KOPPUGPT_AUTO_FIRST_CONTENT_TIMEOUT_MS`). Models without measured latency evidence (notably the Reasoning model) get no aggressive deadline. Manual mode never uses this budget - an explicit choice keeps the generous phased timeouts.
-
-### Model eligibility and challengers
-
-Eligibility metadata lives on each `ModelConfig` and deliberately separates two facts: catalogue/hosted-endpoint status (`endpointStatus`, `lifecycleStatus`, `licenseNote`) versus access with this project's key (`accessStatus`: `unverified` | `live_success` | `live_denied`, with dated `lastLiveSuccessOn`/`lastLiveFailureOn` evidence). A model is only labelled `live_success` with dated deployment/benchmark evidence (currently GLM-5.3-Flash and Qwen4-35B-A3B, from owner-supplied production logs on 2026-12-25); Kimi and Nemotron remain `unverified` until recorded. No production mapping was changed without live evidence: no NVIDIA key was available in the development environment, therefore **no live benchmark was executed** and challenger models are documented in `BENCHMARK_CANDIDATES` for evaluation, not deployed. Current challengers (rechecked 2026-12-25): `poolside/laguna-xs-2.1` (coding-focused, listed as a Free Endpoint; NVIDIA example params temperature=1/top_p=0.95), `stepfun-ai/step-5-preview` (preview checkpoint; official reference documents no `reasoning_effort` and states reasoning stays enabled, so only documented params are ever sent), and `nvidia/nemotron-3.5-super-vl-120b-a12b` (early-access vision-language model; text candidate only). Deprecated or research-only endpoints are never allowlisted.
-
-### Benchmarking models
-
-`scripts/benchmark-models.mjs` runs identical synthetic prompts against candidates through the real streaming endpoint (sequential, warm-ups, per-request timeouts, p50/p90/p95 headers/first-chunk/first-content/first-reasoning/total latency, reliability and error breakdowns) and writes a structured JSON report. Quality is reported as separate dimensions - objective correctness pass rate, instruction-following pass rate, and executed code-test pass rate - which are proxies; subjective quality requires human review. Token throughput and character throughput are tracked separately and rankings (per category: Coding/Reasoning/General/Fast, never cross-category) use one consistent unit per group. Confidence is per prompt/category: `--reps 1` (the default) is **exploratory**; promotion-grade evidence needs at least 5 successful repetitions of every prompt in the category (`categoryStats.confidence`). The report records `runKind` (`live_nvidia` vs `local_mock` vs dry-run/not-executed) so mock results can never be mistaken for NVIDIA measurements.
-
-Generated code is executed **only** inside a locked-down Docker sandbox (`scripts/benchmark-sandbox.mjs`: `--network none`, read-only rootfs + mount, 128m/0.5CPU/32 PIDs, `cap-drop=ALL`, non-root, empty environment - the NVIDIA key never enters the container, named-container cleanup on timeout, output caps, pinned `node:22-alpine` image preflight-checked locally with no automatic pulls). If Docker/the image is unavailable, code checks fail closed as `not_executed_sandbox_unavailable` (excluded from pass rates, never run on the host, never counted as model failures). The key is read from the environment only and never stored in the report:
+## Production Checks & Benchmarking
 
 ```bash
-npm run benchmark -- --dry-run                 # validate the plan, no network/key needed
-NVIDIA_API_KEY=... npm run benchmark           # all production + challenger candidates
-NVIDIA_API_KEY=... npm run benchmark -- --models production --reps 3
-NVIDIA_API_KEY=... npm run benchmark -- --glm-effort low    # GLM reasoning A/B (low vs high)
+npm run typecheck                 # TypeScript verification (tsc --noEmit)
+npm run lint                      # ESLint check
+npm test                          # Unit tests (router, zero-cost guard, quota manager, adapters, storage, sandbox)
+npm run build                     # Next.js production build
+npm run test:e2e                  # End-to-end API suite against mock upstreams (requires npm run build)
+npm run benchmark -- --dry-run    # Validate multi-provider benchmark plan (no network calls)
 ```
 
-Without `NVIDIA_API_KEY` the tool writes a `not_executed_no_api_key` report and exits non-zero; it never invents results. Treat `benchmark-results.json` as local scratch output (gitignored).
+Live benchmarking via [`scripts/benchmark-models.mjs`](scripts/benchmark-models.mjs) uses the same Docker-sandboxed execution ([`scripts/benchmark-sandbox.mjs`](scripts/benchmark-sandbox.mjs)) and runs only against verified free candidates whose provider key is set in the environment.
 
-### Model attribution (internal)
+---
 
-Model attribution is collected and stored, but **not displayed in the chat UI**: assistant messages show their content and the normal Copy/Regenerate actions only, with no model name, model-details toggle, or attribution panel underneath. Two facts are still distinguished internally:
+## Free-Tier Limitations & Operational Notes
+- **Account-level tiers:** Free-tier limits apply at the provider account/project level (`Groq Free Plan` caps models such as `openai/gpt-oss-120b`, `qwen/qwen3.8-27b`, and `openai/gpt-oss-20b` at `10 RPM / 100 RPD / 8K TPM / 200K TPD`; OpenRouter `:free` keys without paid credits cap at `50 RPD`; Gemini Free Tier omits Google Search/Maps grounding). Conservative defaults in `lib/ai/model-registry.ts` stay below these thresholds.
+- **Multi-instance deployments on Vercel:** Without Upstash Redis (`UPSTASH_REDIS_REST_URL` and `UPSTASH_REDIS_REST_TOKEN`), both IP rate limits and provider quotas run per serverless instance in memory and reset on cold starts.
+- **Browser storage & capabilities:** Conversations live locally in IndexedDB (not encrypted, not synced server-side), while messages and relevance-filtered personal context are transmitted to the active third-party AI provider when generating replies. Document parsing, image uploads, web search, and speech are not implemented.
 
-- **Resolved by ShankarGPT** — the model the backend selected for the requested category (from the `x-shankargpt-model-id` / `x-shankargpt-model-name` headers). Alone, this does not prove NVIDIA served that model.
-- **Reported by NVIDIA** — the model reported in the upstream stream metadata, when NVIDIA provides it.
+---
 
-Attribution is stored per message (IndexedDB) for debugging, benchmarking, and exports, and is included in the backend timing logs; the top model selector and composer mode label are unchanged.
-
-## Current implementation
-- Next.js App Router + TypeScript
-- NVIDIA-compatible streaming chat endpoint with server-only API key
-- Server-side model resolution: client-supplied model IDs are rejected, unknown categories return 400. Manual modes never fall back; Auto mode has the single disclosed pre-visible-content fallback described above (429s are returned, not retried)
-- Per-IP rate limiting: Redis-backed via Upstash when `UPSTASH_REDIS_REST_URL`/`UPSTASH_REDIS_REST_TOKEN` (or legacy Vercel KV `KV_REST_API_*`) are configured — shared across serverless instances — with a per-instance in-memory fallback for local development. Default 20 requests/IP/minute (`KOPPUGPT_RATE_LIMIT_PER_MINUTE` to tune)
-- Request hardening: 256 KB body cap enforced while reading, message count/length/total-input caps, trimmed API key validation, explicit stream reader cleanup on disconnect, defensive security headers (`X-Frame-Options`, `X-Content-Type-Options`, `Referrer-Policy`, `Permissions-Policy`, `Content-Security-Policy`), and safe generic error responses
-- Upstream timeouts: 180 s awaiting response headers (provider queueing/cold start), 120 s idle between streamed chunks, 300 s overall; client Stop aborts the upstream request immediately, including before the first byte
-- Structured timing logs (`koppugpt_chat_timing`, one JSON line per request: application phases `rateLimitMs`/`bodyReadMs`/`parseMs`/`routeMs`/`contextMs`/`backendOverheadMs`/`firstByteForwardedMs`, provider phases `upstreamResponseMs`/`firstChunkMs`/`firstContentMs`, totals, token counts when provided, category/model IDs, routing/fallback attribution, `earlyStream` flag, statuses). Logs never contain prompts, message content, or keys. Use them to benchmark the four models in your own deployment — no benchmark with real credentials was executed by the maintainers of this change
-- Token- and limit-budgeted conversation history (`lib/history.ts`: enforces the 40-message cap, 30,000-character per-message cap, 120,000-character total cap, adjacent same-role collapsing, and opening-exchange preservation when it fits) so long chats never hit avoidable 400 errors and stream quickly
-- Per-conversation generation tracking: multiple conversations can stream concurrently; switching/creating conversations never mixes responses, and stale requests cannot overwrite newer state
-- IndexedDB conversation persistence with reload recovery (interrupted streams are recovered as stopped, never stuck "thinking")
-- Import/export: full versioned JSON backup (atomic single-transaction replacement with **pre-validation before interrupting active streams** and an explicit **replace confirmation dialog** showing backup vs current counts) plus **single-conversation Markdown and JSON export**
-- New conversations, recent history, search with **clear button, match highlighting, snippet previews, All/Pinned quick filter, and Any/You/AI scope** (`/` focuses it, `⌘K`/`Ctrl+K` starts a new conversation), inline rename (sidebar and header), pin indicator & toggle, archive/restore, bulk management, folders, streaming-safe **syntax-highlighted code blocks** with language badge/line count/word-wrap/copy button, safe external links, scrollable tables, copy message, **regenerate/retry**, **continue response**, **edit-and-resend**, error callout boxes, scroll-to-bottom button, composer character counter, send-on-Enter preference, tabbed Settings with storage overview, **Dark/Light/System theme**, Auto/manual quick mode pills, and branded `error.tsx`/`not-found.tsx` pages
-- Responsive desktop/mobile shell with slide-out drawer backdrop, skip-to-composer link, WCAG-conscious contrast tokens, and reduced-motion support
-
-## Production checks
-```bash
-npm run typecheck
-npm run lint
-npm run build
-npm test        # unit tests (models, auto routing, validation, import atomicity, rate limiter)
-npm run benchmark -- --dry-run  # validate the live-model benchmark plan (needs NVIDIA_API_KEY for a real run)
-npm run test:e2e  # end-to-end API tests against a local mock upstream (requires `npm run build`)
-```
-
-## Important limitations
-- **Rate limiting without Redis is per-instance only.** For a public serverless deployment, configure Upstash (see `.env.example`); otherwise limits reset on cold starts and differ per instance. An unauthenticated public deployment can still consume NVIDIA quota within the configured limits — set limits deliberately.
-- Per-model parameters are explicit in `lib/ai/models.ts` (GLM `reasoning_effort=high` vs the provider-default `max`, Nemotron `reasoning_budget=1024` vs default 16384, Kimi `high` + usage streaming); the optional per-category env overrides let an operator A/B these without a code change. The GLM low-vs-high A/B and challenger evaluation still need a live run of `npm run benchmark` with real credentials - no live benchmark was executed in the development environment for this overhaul, so production mappings and reasoning settings were deliberately not changed on speculation. Live per-model latency/first-token numbers in this repository's documentation are therefore not available; use the timing logs and benchmark script in a deployment that has the key.
-- Conversations are stored locally in the browser, but messages (and budgeted recent context) are sent to a third-party AI service to generate responses. There is no end-to-end local processing.
-- Browser-local data is not encrypted. Clearing browser storage deletes conversations, and importing a backup **replaces** all current local data.
-- Document parsing, image attachments, web search, and speech are not included.
-
-## Vercel
-Import the Git repository into Vercel and set `NVIDIA_API_KEY` in Project Settings → Environment Variables. Redeploy after changing environment variables. The legacy `NVIDIA_MODEL_ID` variable is **not referenced anywhere in the code** (verified 2026-12-25) and is safe to remove from the Vercel project; models are resolved per-request from the server allowlist.
-
-### Production rate limiting (required for public deployments)
-The in-memory limiter is **per-instance only** (resets on cold starts, differs across serverless instances) and is meant for local development. For production:
-
-1. Create a free Redis database at [upstash.com](https://upstash.com) (or attach an Upstash/Vercel KV store from the Vercel Marketplace to this project).
-2. In the database's **REST API** section, copy the REST URL and REST Token.
-3. Add them to Vercel Project Settings → Environment Variables (Production scope):
-   - `UPSTASH_REDIS_REST_URL` = the REST URL
-   - `UPSTASH_REDIS_REST_TOKEN` = the REST Token
-   
-   (Legacy Vercel KV-provided names `KV_REST_API_URL` / `KV_REST_API_TOKEN` are also honoured automatically.)
-4. Optionally set `KOPPUGPT_RATE_LIMIT_PER_MINUTE` (default `20`).
-5. Redeploy. Verify in the function logs: requests should no longer show the one-time `koppugpt_rate_limit_memory_only` warning, and timing logs (`koppugpt_chat_timing`) should carry `"backend":"upstash"` on `rate_limited` outcomes.
-
-Never commit these values to Git or paste them into chat/issues — they belong only in the deployment's environment configuration. As an additional layer, a Vercel Firewall (WAF) rate-limit rule for `/api/chat` can be configured in the Vercel dashboard; it complements, and does not replace, the application limiter above.
-
-> Note: if the Vercel dashboard shows two projects for this repository (e.g. a duplicate such as `koppugpt8263`), make sure only the intended project (`koppugpt`, serving `koppugpt.vercel.app`) is connected to this repo's `main` branch and production domain. The duplicate's failing deployments could not be inspected from the development sandbox (no Vercel API access there); before removing anything (owner approval required): open the duplicate project, check its Git link, root directory, framework preset, environment variables and domain list, and review its failing deployment logs. If it is linked to the same repo/`main` with no unique domain or settings, remove its production domain association first, then delete the duplicate project. This repository contains no `vercel.json`, so project settings live in the Vercel dashboard, not in Git. A build warning `Unknown env config "cache-dir"` does not come from this repository (no `.npmrc`/`vercel.json`/cache-dir setting exists in Git); it originates in the Vercel build environment - check the project's build environment variables there if it persists.
+## Vercel Deployment
+1. Import this repository into Vercel and keep **Zero-Cost Mode** enabled (`SHANKARGPT_ZERO_COST_MODE=true`).
+2. Add `GEMINI_API_KEY`, `GROQ_API_KEY`, `OPENROUTER_API_KEY`, `ENABLE_GEMINI=true`, `ENABLE_GROQ=true`, `ENABLE_OPENROUTER=true`, and `ENABLE_NVIDIA_BACKUP=false` in **Project Settings → Environment Variables** (never `NEXT_PUBLIC_*`).
+3. Configure `UPSTASH_REDIS_REST_URL` and `UPSTASH_REDIS_REST_TOKEN` for shared cross-instance IP rate limiting and `RPM/RPD/TPM/TPD` quota protection.
+4. Redeploy and verify `GET /api/health` returns `"zeroCostMode": true` and `"configured": true`.
