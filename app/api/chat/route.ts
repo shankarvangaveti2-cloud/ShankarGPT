@@ -1,17 +1,23 @@
 import { NextRequest } from "next/server";
-import { aiConfig } from "@/lib/ai/config";
+import { isZeroCostModeEnabled } from "@/lib/ai/config";
 import { SYSTEM_PROMPT } from "@/lib/ai/prompts";
 import { selectPersonalContext } from "@/lib/ai/personal-context";
 import {
   attributionHeaders,
   attributionJson,
-  AUTO_FALLBACK_CATEGORY,
-  AVAILABLE_MODELS,
-  resolveModel,
-  resolveRequestedMode,
-  type AttributionContext,
-  type ResolvedModel,
+  CATEGORY_DISPLAY_LABELS,
+  toCompatModel,
+  type AttributionMetadata,
+  type ModelConfig,
 } from "@/lib/ai/models";
+import {
+  getProviderAdapter,
+  getProviderReadinessSummary,
+} from "@/lib/ai/provider-registry";
+import { globalQuotaManager } from "@/lib/ai/quota-manager";
+import { buildCandidateChain, isRequestedMode } from "@/lib/ai/router";
+import { authorizeZeroCostRequest } from "@/lib/ai/zero-cost-guard";
+import type { ProviderAttemptTarget, ProviderId } from "@/lib/ai/providers/types";
 import {
   chatRequestSchema,
   MAX_REQUEST_BODY_BYTES,
@@ -200,9 +206,27 @@ export async function POST(request: NextRequest) {
     );
   }
 
-  if (!process.env.NVIDIA_API_KEY?.trim()) {
+  if (!isZeroCostModeEnabled()) {
     return Response.json(
-      { error: "The AI service is temporarily unavailable." },
+      {
+        error:
+          "No eligible free AI provider is currently available. Please try again later.",
+      },
+      { status: 503 }
+    );
+  }
+
+  const readiness = getProviderReadinessSummary();
+  const hasReadyFreeProvider =
+    readiness.gemini.ready ||
+    readiness.groq.ready ||
+    readiness.openrouter.ready;
+  if (!hasReadyFreeProvider) {
+    return Response.json(
+      {
+        error:
+          "No eligible free AI provider is currently available. Please try again later.",
+      },
       { status: 503 }
     );
   }
@@ -259,53 +283,68 @@ export async function POST(request: NextRequest) {
   phaseTimings.parseMs = Date.now() - parseStartedAt;
 
   // Resolve the requested mode on the server. The client sends a mode
-  // ("auto" or an allowlisted category); the actual NVIDIA model ID is
-  // resolved here from lib/ai/models.ts. "auto" is routed
-  // deterministically; a manual category is always honoured exactly.
-  // An unknown/missing mode or a client-supplied raw model ID is
-  // rejected outright. The single controlled Auto fallback below is
-  // the only exception to "exactly the resolved model", and it is
-  // disclosed in headers, logs, and attribution.
+  // ("auto" or an allowlisted category); the verified free provider/model
+  // chain is resolved here from lib/ai/router.ts and lib/ai/model-registry.ts.
+  // An unknown/missing mode or a client-supplied raw model ID is rejected
+  // outright. Multi-provider zero-cost fallback strictly runs before any
+  // visible content is committed downstream.
   const routeStartedAt = Date.now();
-  const resolved = resolveRequestedMode(body.model, parsed.data.messages);
-  phaseTimings.routeMs = Date.now() - routeStartedAt;
-  if (!resolved) {
+  const rawRequestedMode =
+    typeof body.model === "string" ? body.model.trim().toLowerCase() : "";
+  if (!isRequestedMode(rawRequestedMode)) {
     return Response.json(
       { error: "Please choose a response mode and try again." },
       { status: 400 }
     );
   }
 
-  const requestedMode = resolved.requestedMode;
+  const { decision, candidates } = buildCandidateChain(
+    rawRequestedMode,
+    parsed.data.messages
+  );
+  phaseTimings.routeMs = Date.now() - routeStartedAt;
+
+  const requestedMode = decision.requestedMode;
   // Early-stream policy for THIS request (see EARLY_STREAM above):
   // manual choices commit as soon as upstream headers arrive; Auto keeps
-  // the pre-content pull so its single fallback stays safe unless the
+  // the pre-content pull so pre-content fallback stays safe unless the
   // operator explicitly opted in with KOPPUGPT_EARLY_STREAM=all.
   const earlyCommit =
     EARLY_STREAM === "all" ||
     (EARLY_STREAM === "manual" && requestedMode !== "auto");
-  const autoRouted = resolved.autoRouted;
-  const routeReason = resolved.routeReason;
-  // `selectedModel`/`category` are mutable: the one controlled Auto
-  // fallback (below) may switch them exactly once, strictly before
-  // any visible content has been returned to the client. In manual
-  // mode they never change.
-  let selectedModel: ResolvedModel = resolved.model;
-  let category = resolved.category;
+  const autoRouted = decision.autoRouted;
+  const routeReason = decision.reason;
+
+  let activeTarget: ProviderAttemptTarget = candidates[0];
+  let selectedModel: ModelConfig = toCompatModel(activeTarget.model);
+  const category = decision.category;
   let fallbackUsed = false;
   let fallbackFromModelId: string | undefined;
+  let firstAttemptedOrExhaustedModelId: string | undefined;
+  let firstAttemptedOrExhaustedProvider: ProviderId | undefined;
   const attemptedModelIds: string[] = [];
+  let reservedProvider: ProviderId | null = null;
   // First-content budget applied to the current attempt (Auto only).
   let attemptFirstContentBudgetMs: number | null = null;
 
-  const attribution = (): AttributionContext => ({
+  const releaseReservedSlot = () => {
+    if (reservedProvider) {
+      globalQuotaManager.release(reservedProvider);
+      reservedProvider = null;
+    }
+  };
+
+  const attributionMeta = (): AttributionMetadata => ({
+    modelId: selectedModel.id,
+    modelName: CATEGORY_DISPLAY_LABELS[category] ?? selectedModel.name,
     requestedMode,
     category,
     autoRouted,
     fallbackUsed,
     fallbackFromModelId,
   });
-  const headersNow = () => attributionHeaders(selectedModel, attribution());
+  const headersNow = () => attributionHeaders(attributionMeta());
+  const jsonMeta = () => attributionJson(attributionMeta());
 
   // Relevance-selected personal context (lib/ai/personal-context.ts):
   // injected as its own system message only when the latest user turn
@@ -420,6 +459,8 @@ export async function POST(request: NextRequest) {
     timingLogged = true;
     logChatTiming({
       outcome,
+      provider: selectedModel.provider,
+      zeroCostVerified: true,
       requestedMode,
       category,
       autoRouted,
@@ -430,18 +471,12 @@ export async function POST(request: NextRequest) {
       ...(attemptFirstContentBudgetMs !== null
         ? { autoFirstContentBudgetMs: attemptFirstContentBudgetMs }
         : {}),
-      // modelId is retained for compatibility; resolvedModelId is the
-      // explicit name for the backend-resolved model (reportedModelId
-      // in streamTimingFields is the NVIDIA-reported one).
       modelId: selectedModel.id,
       resolvedModelId: selectedModel.id,
+      thinkingEffort: activeTarget.thinkingEffort,
       inputMessageCount: parsed.data.messages.length,
       inputChars,
       totalMs: Date.now() - receivedAt,
-      // Application-side phase timings (request receipt -> phase end),
-      // kept separate from the provider timings above. backendOverheadMs
-      // = receipt -> first upstream fetch start; firstByteForwardedMs =
-      // receipt -> first byte enqueued to the client.
       ...phaseTimings,
       ...(firstFetchStartMs !== undefined
         ? { backendOverheadMs: firstFetchStartMs - receivedAt }
@@ -454,29 +489,9 @@ export async function POST(request: NextRequest) {
     });
   };
 
-  // The single controlled Auto fallback. Eligibility is enforced by
-  // the callers: Auto mode only, once only, strictly before any
-  // visible content has been returned to the client, and never for
-  // auth failures, invalid requests, client cancellation, overall
-  // deadline expiry, or upstream 429 (an account-wide rate limit is
-  // not evidence that another model will succeed, and re-issuing
-  // would just burn another provider request). Manual mode never
-  // falls back.
-  const activateFallback = () => {
-    fallbackUsed = true;
-    fallbackFromModelId = selectedModel.id;
-    category = AUTO_FALLBACK_CATEGORY[category];
-    // Resolve through the allowlist (+ any operator A/B overrides) so a
-    // fallback lands on the same configuration a manual request to that
-    // category would use.
-    selectedModel = resolveModel(category) ?? AVAILABLE_MODELS[category];
-  };
-  const canFallback = (retryable: boolean) =>
-    requestedMode === "auto" && !fallbackUsed && retryable && !clientCancelled;
-
   // Keep fallback attribution in headers, response metadata and logs.
   // Error copy shown in the chat stays product-neutral and never names
-  // the upstream model or infrastructure.
+  // upstream providers, model IDs, or internal infrastructure.
   const fallbackDisclosure = () =>
     fallbackUsed ? " A retry was already attempted." : "";
 
@@ -495,8 +510,6 @@ export async function POST(request: NextRequest) {
   let reasoningChunks = 0;
   let completionTokens: number | undefined;
   let promptTokens: number | undefined;
-  // Model actually reported by NVIDIA in stream metadata (distinct
-  // from the backend-resolved modelId logged for every request).
   let reportedModelId: string | undefined;
 
   const resetTap = () => {
@@ -536,8 +549,9 @@ export async function POST(request: NextRequest) {
           }
         }
         if (
-          typeof delta?.reasoning_content === "string" &&
-          delta.reasoning_content
+          (typeof delta?.reasoning_content === "string" &&
+            delta.reasoning_content) ||
+          (typeof delta?.reasoning === "string" && delta.reasoning)
         ) {
           reasoningChunks += 1;
         }
@@ -616,6 +630,39 @@ export async function POST(request: NextRequest) {
     }
   }
 
+  const sleepWithAbort = (ms: number, signal: AbortSignal) =>
+    new Promise<void>((resolve, reject) => {
+      if (signal.aborted) {
+        reject(new DOMException("Aborted", "AbortError"));
+        return;
+      }
+      const onAbort = () => {
+        clearTimeout(timer);
+        reject(new DOMException("Aborted", "AbortError"));
+      };
+      const timer = setTimeout(() => {
+        signal.removeEventListener("abort", onAbort);
+        resolve();
+      }, ms);
+      signal.addEventListener("abort", onAbort, { once: true });
+    });
+
+  const hasNextReadyCandidate = (fromIdx: number) => {
+    for (let i = fromIdx; i < candidates.length; i += 1) {
+      const candidate = candidates[i];
+      const nextAdapter = getProviderAdapter(candidate.model.provider);
+      if (
+        nextAdapter.isEnabled() &&
+        nextAdapter.hasApiKey() &&
+        candidate.model.available &&
+        candidate.model.pricing.verifiedFreeTier
+      ) {
+        return true;
+      }
+    }
+    return false;
+  };
+
   try {
     let upstream: Response | undefined;
     let upstreamResponseMs = 0;
@@ -624,316 +671,409 @@ export async function POST(request: NextRequest) {
       | undefined;
     let commitBuffered: Uint8Array[] = [];
     let commitEnded = false;
+    let committed = false;
 
-    // Upstream attempt loop: at most two iterations (primary + the
-    // one controlled Auto fallback). Fallback can only trigger
-    // before first visible content has been committed to the client:
-    // awaiting headers, HTTP error before streaming, or the
-    // pre-content pull failing/timing out/ending without content.
-    for (;;) {
-      attemptedModelIds.push(selectedModel.id);
-      upstreamPhase = "awaiting_response";
-      timedOut = false;
-      timeoutPhase = undefined;
-      timeoutKind = undefined;
-      controller = new AbortController();
-      if (clientCancelled) controller.abort();
-      armPhaseTimer(UPSTREAM_HEADERS_TIMEOUT_MS, "headers");
+    let hasQuotaExhaustion = false;
+    let hasTimeout = false;
+    let hasConnectOrUpstreamError = false;
+    const authBlockedProviders = new Set<ProviderId>();
+    let lastStatus: number | undefined;
+    let lastErrorName: string | undefined;
 
-      // Auto first-content budget for this attempt (env override wins
-      // over the per-model budget; models without one - notably
-      // difficult reasoning models - get no aggressive deadline).
-      // The first-content budget only makes sense while an attempt is
-      // still uncommitted (Auto pre-content buffering). Early streaming
-      // commits at headers, so there is no uncommitted attempt to abort.
-      attemptFirstContentBudgetMs =
-        !earlyCommit && requestedMode === "auto"
-          ? (AUTO_FIRST_CONTENT_TIMEOUT_MS ??
-            selectedModel.firstContentBudgetMs ??
-            null)
-          : null;
-      if (attemptFirstContentBudgetMs !== null) {
-        const remainingOverall = Math.max(
-          0,
-          overallDeadlineAt - Date.now()
-        );
-        armFirstContentTimer(
-          Math.min(attemptFirstContentBudgetMs, remainingOverall)
-        );
+    for (let candidateIdx = 0; candidateIdx < candidates.length; candidateIdx += 1) {
+      const target = candidates[candidateIdx];
+      if (authBlockedProviders.has(target.model.provider)) {
+        continue;
       }
+      const adapter = getProviderAdapter(target.model.provider);
+      let transientRetriesLeft = 1;
 
-      const fetchStartedAt = Date.now();
-      if (firstFetchStartMs === undefined) firstFetchStartMs = fetchStartedAt;
-      let fetchError: unknown;
-      try {
-        upstream = await fetch(
-          `${aiConfig.baseURL}/chat/completions`,
-          {
-            method: "POST",
-            headers: {
-              Authorization: `Bearer ${process.env.NVIDIA_API_KEY!.trim()}`,
-              "Content-Type": "application/json",
-              Accept: "text/event-stream",
-            },
-            body: JSON.stringify({
-              model: selectedModel.id,
-              messages: [
-                ...systemMessages,
-                ...parsed.data.messages,
-              ],
-              temperature: 0.6,
-              max_tokens: selectedModel.maxTokens,
-              stream: true,
-              // Per-model generation parameters from lib/ai/models.ts.
-              // Sent explicitly because provider defaults are harmful for
-              // latency here (e.g. GLM reasoning_effort defaults to max,
-              // Nemotron reasoning_budget defaults to 16384).
-              ...(selectedModel.reasoningEffort
-                ? { reasoning_effort: selectedModel.reasoningEffort }
-                : {}),
-              ...(selectedModel.reasoningBudget
-                ? { reasoning_budget: selectedModel.reasoningBudget }
-                : {}),
-              ...(selectedModel.chatTemplateKwargs
-                ? { chat_template_kwargs: selectedModel.chatTemplateKwargs }
-                : {}),
-              ...(selectedModel.includeUsageInStream
-                ? { stream_options: { include_usage: true } }
-                : {}),
-            }),
-            signal: controller.signal,
-            cache: "no-store",
+      while (true) {
+        if (clientCancelled) {
+          throw new DOMException("Aborted", "AbortError");
+        }
+
+        const remainingOverallMs = overallDeadlineAt - Date.now();
+        if (remainingOverallMs <= 0) {
+          timedOut = true;
+          timeoutKind = "overall";
+          timeoutPhase = upstreamPhase;
+          throw new DOMException("Timed out", "AbortError");
+        }
+
+        const auth = await authorizeZeroCostRequest({
+          provider: target.model.provider,
+          model: target.model,
+          requestedMaxTokens: target.model.defaultMaxTokens,
+          quotaManager: globalQuotaManager,
+        });
+
+        if (!auth.allowed) {
+          if (auth.code === "PROVIDER_AUTH_UNAVAILABLE") {
+            authBlockedProviders.add(target.model.provider);
+            if (!firstAttemptedOrExhaustedModelId) {
+              firstAttemptedOrExhaustedModelId = target.model.id;
+              firstAttemptedOrExhaustedProvider = target.model.provider;
+            }
+          } else if (
+            auth.code === "QUOTA_EXHAUSTED" &&
+            !authBlockedProviders.has(target.model.provider)
+          ) {
+            hasQuotaExhaustion = true;
+            if (!firstAttemptedOrExhaustedModelId) {
+              firstAttemptedOrExhaustedModelId = target.model.id;
+              firstAttemptedOrExhaustedProvider = target.model.provider;
+            }
           }
-        );
-      } catch (error) {
-        fetchError = error;
-      }
-
-      if (fetchError) {
-        clearFirstContentTimer();
-        // Retryable pre-content failures: connection errors and
-        // headers/first-content timeouts. Overall-timeout and
-        // client-cancel aborts are never retried.
-        const isAbort =
-          fetchError instanceof Error && fetchError.name === "AbortError";
-        const retryable =
-          !clientCancelled &&
-          (!isAbort ||
-            timeoutKind === "headers" ||
-            timeoutKind === "first_content");
-        if (canFallback(retryable)) {
-          console.error(
-            "NVIDIA upstream failed before response (attempting Auto fallback):",
-            selectedModel.id,
-            isAbort ? `timeout:${timeoutKind}` : "connect_error"
-          );
-          activateFallback();
-          continue;
+          break;
         }
-        throw fetchError;
-      }
 
-      upstreamResponseMs = Date.now() - fetchStartedAt;
-      upstreamPhase = "streaming";
+        reservedProvider = target.model.provider;
+        activeTarget = target;
+        selectedModel = toCompatModel(target.model);
+        if (!firstAttemptedOrExhaustedModelId) {
+          firstAttemptedOrExhaustedModelId = target.model.id;
+          firstAttemptedOrExhaustedProvider = target.model.provider;
+        } else if (
+          firstAttemptedOrExhaustedModelId !== target.model.id ||
+          (firstAttemptedOrExhaustedProvider !== undefined &&
+            firstAttemptedOrExhaustedProvider !== target.model.provider)
+        ) {
+          fallbackUsed = true;
+          fallbackFromModelId = firstAttemptedOrExhaustedModelId;
+        }
 
-      if (!upstream!.ok) {
-        clearFirstContentTimer();
-        const status = upstream!.status;
-        // Eligible for the one Auto fallback: model unavailable (404)
-        // and provider 5xx. NOT eligible: 401/403 (masking a server
-        // config problem), other 4xx (invalid request), and 429
-        // (account-wide limit - another model request proves nothing
-        // and burns provider quota; the client gets a clear 429).
-        const retryable = status === 404 || status >= 500;
-        if (canFallback(retryable)) {
+        attemptedModelIds.push(`${target.model.provider}:${target.model.id}`);
+        upstreamPhase = "awaiting_response";
+        timedOut = false;
+        timeoutPhase = undefined;
+        timeoutKind = undefined;
+        controller = new AbortController();
+        if (clientCancelled) controller.abort();
+        armPhaseTimer(
+          Math.min(UPSTREAM_HEADERS_TIMEOUT_MS, remainingOverallMs),
+          "headers"
+        );
+
+        attemptFirstContentBudgetMs =
+          !earlyCommit && requestedMode === "auto"
+            ? (AUTO_FIRST_CONTENT_TIMEOUT_MS ??
+              selectedModel.firstContentBudgetMs ??
+              null)
+            : null;
+        if (attemptFirstContentBudgetMs !== null) {
+          const remainingNow = Math.max(0, overallDeadlineAt - Date.now());
+          armFirstContentTimer(
+            Math.min(attemptFirstContentBudgetMs, remainingNow)
+          );
+        }
+
+        const fetchStartedAt = Date.now();
+        if (firstFetchStartMs === undefined) firstFetchStartMs = fetchStartedAt;
+        let fetchError: unknown;
+        try {
+          upstream = await adapter.sendChatStream({
+            model: target.model,
+            messages: [...systemMessages, ...parsed.data.messages],
+            thinkingEffort: target.thinkingEffort,
+            maxTokens: target.model.defaultMaxTokens,
+            signal: controller.signal,
+          });
+        } catch (error) {
+          fetchError = error;
+        }
+
+        if (fetchError) {
+          releaseReservedSlot();
+          clearFirstContentTimer();
+          await globalQuotaManager.markError(target.model.provider);
+          lastErrorName =
+            fetchError instanceof Error ? fetchError.name : "connect_error";
+
+          if (clientCancelled || timeoutKind === "overall") {
+            throw fetchError;
+          }
+
+          if (
+            timedOut &&
+            (timeoutKind === "headers" || timeoutKind === "first_content")
+          ) {
+            hasTimeout = true;
+            console.error(
+              "Provider upstream timed out before response:",
+              target.model.provider,
+              target.model.id,
+              timeoutKind
+            );
+            break;
+          }
+
+          hasConnectOrUpstreamError = true;
+          if (
+            transientRetriesLeft > 0 &&
+            Date.now() + 4000 < overallDeadlineAt
+          ) {
+            transientRetriesLeft -= 1;
+            const backoffMs = 200 + Math.floor(Math.random() * 150);
+            try {
+              await sleepWithAbort(backoffMs, request.signal);
+            } catch {
+              throw fetchError;
+            }
+            continue;
+          }
+
           console.error(
-            "NVIDIA upstream error before content (attempting Auto fallback):",
+            "Provider upstream connect failed:",
+            target.model.provider,
+            target.model.id
+          );
+          break;
+        }
+
+        upstreamResponseMs = Date.now() - fetchStartedAt;
+        upstreamPhase = "streaming";
+
+        if (!upstream!.ok) {
+          const status = upstream!.status;
+          lastStatus = status;
+          const retryAfterHeader = Number(upstream!.headers.get("retry-after"));
+          const errorBody = await upstream!.text().catch(() => "");
+          releaseReservedSlot();
+          clearFirstContentTimer();
+
+          // Log status + size only (never echo request/response body or keys).
+          console.error(
+            "Provider upstream error:",
+            target.model.provider,
             status,
-            selectedModel.id
+            `bodyBytes=${errorBody.length}`
           );
-          await upstream!.body?.cancel().catch(() => undefined);
-          activateFallback();
-          continue;
+
+          if (status === 429) {
+            hasQuotaExhaustion = true;
+            const cooldownSeconds =
+              Number.isFinite(retryAfterHeader) && retryAfterHeader > 0
+                ? Math.min(300, Math.max(5, Math.ceil(retryAfterHeader)))
+                : 60;
+            await globalQuotaManager.markExhausted(
+              target.model.provider,
+              cooldownSeconds
+            );
+            break;
+          }
+
+          if (status === 401 || status === 402 || status === 403) {
+            authBlockedProviders.add(target.model.provider);
+            await globalQuotaManager.markAuthBlocked(target.model.provider, 300);
+            break;
+          }
+
+          if (status === 404) {
+            hasConnectOrUpstreamError = true;
+            await globalQuotaManager.markError(target.model.provider);
+            break;
+          }
+
+          if (status >= 500 || status === 408) {
+            hasConnectOrUpstreamError = true;
+            await globalQuotaManager.markError(target.model.provider);
+            if (
+              transientRetriesLeft > 0 &&
+              Date.now() + 4000 < overallDeadlineAt &&
+              !clientCancelled
+            ) {
+              transientRetriesLeft -= 1;
+              const backoffMs = 220 + Math.floor(Math.random() * 150);
+              await sleepWithAbort(backoffMs, request.signal).catch(
+                () => undefined
+              );
+              if (clientCancelled) break;
+              continue;
+            }
+            break;
+          }
+
+          hasConnectOrUpstreamError = true;
+          await globalQuotaManager.markError(target.model.provider);
+          break;
         }
 
-        const errorBody = await upstream!.text();
-        clearTimers();
-
-        let message =
-          "Unable to generate a response. Please try again.";
-
-        if (status === 401 || status === 403) {
-          message = "The AI service is temporarily unavailable.";
-        } else if (status === 429) {
-          message = "Too many requests. Please wait a moment and try again.";
-        } else if (status === 404) {
-          // Report the mode-level failure without exposing the internal
-          // model ID or provider name in the chat.
-          message =
-            "This response mode is temporarily unavailable. Please try another mode.";
+        if (!upstream!.body) {
+          releaseReservedSlot();
+          clearFirstContentTimer();
+          hasConnectOrUpstreamError = true;
+          await globalQuotaManager.markError(target.model.provider);
+          console.error(
+            "Provider returned empty response body:",
+            target.model.provider,
+            target.model.id
+          );
+          break;
         }
-        message += fallbackDisclosure();
 
-        // Upstream error bodies can echo request content, so the body is
-        // deliberately NOT logged (status + size only). The user-facing
-        // message below is derived solely from the status code.
-        console.error(
-          "NVIDIA upstream error:",
-          status,
-          `bodyBytes=${errorBody.length}`
-        );
+        if (earlyCommit) {
+          activeReader = upstream!.body.getReader();
+          commitBuffered = [];
+          commitEnded = false;
+          committed = true;
+          break;
+        }
 
-        const responseStatus =
-          status === 429 ? 429 : status >= 500 ? 502 : status;
+        activeReader = upstream!.body.getReader();
+        const pull = await pullPreContent(activeReader);
+        clearFirstContentTimer();
 
-        logTiming("upstream_error", {
-          upstreamStatus: status,
-          upstreamResponseMs,
-        });
+        if (pull.kind === "visible") {
+          commitBuffered = pull.buffered;
+          commitEnded = pull.ended;
+          committed = true;
+          break;
+        }
 
-        return Response.json(
-          { error: message, ...attributionJson(selectedModel, attribution()) },
-          { status: responseStatus, headers: headersNow() }
-        );
+        if (pull.kind === "ended_no_visible") {
+          if (hasNextReadyCandidate(candidateIdx + 1)) {
+            console.error(
+              "Provider stream ended before visible content (failing over):",
+              target.model.provider,
+              target.model.id
+            );
+            controller.abort();
+            releaseReservedSlot();
+            resetTap();
+            hasConnectOrUpstreamError = true;
+            break;
+          }
+          commitBuffered = pull.buffered;
+          commitEnded = true;
+          committed = true;
+          break;
+        }
+
+        if (pull.kind === "buffer_cap") {
+          if (hasNextReadyCandidate(candidateIdx + 1)) {
+            console.error(
+              "Pre-content buffer cap exceeded before visible content (failing over):",
+              target.model.provider,
+              target.model.id
+            );
+            controller.abort();
+            releaseReservedSlot();
+            resetTap();
+            hasConnectOrUpstreamError = true;
+            break;
+          }
+          commitBuffered = pull.buffered;
+          commitEnded = false;
+          committed = true;
+          break;
+        }
+
+        // pull.kind === "error"
+        releaseReservedSlot();
+        await globalQuotaManager.markError(target.model.provider);
+        lastErrorName =
+          pull.error instanceof Error ? pull.error.name : "stream_error";
+
+        if (clientCancelled || timeoutKind === "overall") {
+          throw pull.error;
+        }
+        if (timedOut) {
+          hasTimeout = true;
+        } else {
+          hasConnectOrUpstreamError = true;
+        }
+        resetTap();
+        break;
       }
 
-      if (!upstream!.body) {
-        clearFirstContentTimer();
-        if (canFallback(true)) {
-          console.error(
-            "NVIDIA returned an empty stream before content (attempting Auto fallback):",
-            selectedModel.id
-          );
-          activateFallback();
-          continue;
-        }
-        clearTimers();
-        logTiming("empty_stream", {
-          upstreamStatus: upstream!.status,
+      if (committed) break;
+    }
+
+    if (!committed) {
+      clearTimers();
+      releaseReservedSlot();
+
+      if (hasQuotaExhaustion || lastStatus === 429) {
+        logTiming("quota_exhausted", {
+          ...(lastStatus !== undefined ? { upstreamStatus: lastStatus } : {}),
           upstreamResponseMs,
         });
-
         return Response.json(
           {
             error:
-              "Unable to generate a response. Please try again." +
+              "The free AI allowance for this provider is temporarily exhausted." +
               fallbackDisclosure(),
-            ...attributionJson(selectedModel, attribution()),
+            ...jsonMeta(),
           },
-          { status: 502, headers: headersNow() }
+          { status: 429, headers: headersNow() }
         );
       }
 
-      // Early streaming: commit immediately and forward upstream chunks
-      // as they arrive. Used only where no pre-content Auto fallback is
-      // being protected (manual mode, or the explicit "all" opt-in), so
-      // there is no buffered attempt to discard. The stream below reads
-      // from the same reader; the client parser ignores reasoning deltas,
-      // so no internal reasoning is surfaced by the UI.
-      if (earlyCommit) {
-        activeReader = upstream!.body.getReader();
-        commitBuffered = [];
-        commitEnded = false;
-        break;
-      }
-
-      // Pre-content pull: buffer until first visible content (or a
-      // failure/end). Reasoning-only bytes do NOT commit the attempt.
-      activeReader = upstream!.body.getReader();
-      const pull = await pullPreContent(activeReader);
-      clearFirstContentTimer();
-
-      if (pull.kind === "visible") {
-        commitBuffered = pull.buffered;
-        commitEnded = pull.ended;
-        break;
-      }
-
-      if (pull.kind === "ended_no_visible") {
-        if (canFallback(true)) {
-          console.error(
-            "NVIDIA stream ended before visible content (attempting Auto fallback):",
-            selectedModel.id
-          );
-          controller.abort();
-          resetTap();
-          activateFallback();
-          continue;
-        }
-        // Manual (or fallback already used): commit whatever arrived
-        // (empty or reasoning-only stream passes through as before).
-        commitBuffered = pull.buffered;
-        commitEnded = true;
-        break;
-      }
-
-      if (pull.kind === "buffer_cap") {
-        if (canFallback(true)) {
-          console.error(
-            "Pre-content buffer cap exceeded before visible content (attempting Auto fallback):",
-            selectedModel.id
-          );
-          controller.abort();
-          resetTap();
-          activateFallback();
-          continue;
-        }
-        commitBuffered = pull.buffered;
-        commitEnded = false;
-        break;
-      }
-
-      // pull.kind === "error"
-      if (canFallback(pull.retryable)) {
-        console.error(
-          "NVIDIA stream failed before visible content (attempting Auto fallback):",
-          selectedModel.id,
-          timedOut ? `timeout:${timeoutKind}` : "stream_error"
-        );
-        resetTap();
-        activateFallback();
-        continue;
-      }
-
-      if (clientCancelled) {
-        throw pull.error;
-      }
-
-      clearTimers();
-      if (timedOut) {
+      if (hasTimeout) {
         logTiming("timeout", {
-          upstreamStatus: upstream!.status,
+          ...(lastStatus !== undefined ? { upstreamStatus: lastStatus } : {}),
           upstreamResponseMs,
           timeoutPhase,
           timeoutKind,
-          errorName:
-            pull.error instanceof Error
-              ? pull.error.name
-              : "unknown_error",
+          ...(lastErrorName ? { errorName: lastErrorName } : {}),
         });
         return Response.json(
           {
             error:
               "Unable to generate a response. Please try again." +
               fallbackDisclosure(),
-            ...attributionJson(selectedModel, attribution()),
+            ...jsonMeta(),
           },
           { status: 504, headers: headersNow() }
         );
       }
 
+      if (lastStatus === 404) {
+        logTiming("upstream_error", {
+          upstreamStatus: 404,
+          upstreamResponseMs,
+        });
+        return Response.json(
+          {
+            error: "This model is temporarily unavailable." + fallbackDisclosure(),
+            ...jsonMeta(),
+          },
+          { status: 503, headers: headersNow() }
+        );
+      }
+
+      if (
+        !hasConnectOrUpstreamError ||
+        lastStatus === 401 ||
+        lastStatus === 402 ||
+        lastStatus === 403
+      ) {
+        logTiming("unavailable", {
+          ...(lastStatus !== undefined ? { upstreamStatus: lastStatus } : {}),
+          upstreamResponseMs,
+        });
+        return Response.json(
+          {
+            error:
+              "No eligible free AI provider is currently available. Please try again later.",
+            ...jsonMeta(),
+          },
+          { status: 503, headers: headersNow() }
+        );
+      }
+
       logTiming("upstream_error", {
-        upstreamStatus: upstream!.status,
+        ...(lastStatus !== undefined ? { upstreamStatus: lastStatus } : {}),
         upstreamResponseMs,
-        errorName:
-          pull.error instanceof Error ? pull.error.name : "unknown_error",
+        ...(lastErrorName ? { errorName: lastErrorName } : {}),
       });
       return Response.json(
         {
           error:
             "Unable to generate a response. Please try again." +
             fallbackDisclosure(),
-          ...attributionJson(selectedModel, attribution()),
+          ...jsonMeta(),
         },
         { status: 502, headers: headersNow() }
       );
@@ -973,9 +1113,16 @@ export async function POST(request: NextRequest) {
         }
 
         if (commitEnded) {
+          void globalQuotaManager
+            .recordUsage(selectedModel.provider, {
+              promptTokens,
+              completionTokens,
+            })
+            .catch(() => undefined);
           logTiming("success", streamTimingFields());
           destination.close();
           clearTimers();
+          releaseReservedSlot();
           try {
             reader.releaseLock();
           } catch {
@@ -1001,6 +1148,12 @@ export async function POST(request: NextRequest) {
           }
 
           tapText(tapDecoder.decode());
+          void globalQuotaManager
+            .recordUsage(selectedModel.provider, {
+              promptTokens,
+              completionTokens,
+            })
+            .catch(() => undefined);
           logTiming("success", streamTimingFields());
           destination.close();
         } catch (error) {
@@ -1019,18 +1172,23 @@ export async function POST(request: NextRequest) {
           destination.error(error);
         } finally {
           clearTimers();
-          reader.releaseLock();
+          releaseReservedSlot();
+          try {
+            reader.releaseLock();
+          } catch {
+            // Reader lock already released.
+          }
         }
       },
 
       cancel() {
         // Client went away (Stop button / navigation): abort the
-        // upstream NVIDIA request immediately so no tokens are burned
-        // on a response nobody will read.
+        // upstream request immediately so no tokens are wasted.
         clientCancelled = true;
         controller.abort();
         reader.cancel().catch(() => undefined);
         clearTimers();
+        releaseReservedSlot();
         logTiming("client_cancelled", streamTimingFields());
       },
     });
@@ -1040,15 +1198,13 @@ export async function POST(request: NextRequest) {
         "Content-Type": "text/event-stream; charset=utf-8",
         "Cache-Control": "no-cache, no-transform",
         "X-Accel-Buffering": "no",
-        // The model RESOLVED BY THIS BACKEND for the final category
-        // (plus routing/fallback attribution), present for the whole
-        // stream. (Which model NVIDIA actually reported serving the
-        // stream arrives in the chunks themselves.)
+        // Final server-resolved mode/model attribution headers.
         ...headersNow(),
       },
     });
   } catch (error) {
     clearTimers();
+    releaseReservedSlot();
 
     if (clientCancelled) {
       logTiming("client_cancelled", {
@@ -1059,7 +1215,7 @@ export async function POST(request: NextRequest) {
       return Response.json(
         {
           error: "Request cancelled." + fallbackDisclosure(),
-          ...attributionJson(selectedModel, attribution()),
+          ...jsonMeta(),
         },
         { status: 499, headers: headersNow() }
       );
@@ -1077,7 +1233,7 @@ export async function POST(request: NextRequest) {
           error:
             "Unable to generate a response. Please try again." +
             fallbackDisclosure(),
-          ...attributionJson(selectedModel, attribution()),
+          ...jsonMeta(),
         },
         { status: 504, headers: headersNow() }
       );
@@ -1089,9 +1245,9 @@ export async function POST(request: NextRequest) {
     return Response.json(
       {
         error:
-          "The AI service is temporarily unavailable." +
+          "No eligible free AI provider is currently available. Please try again later." +
           fallbackDisclosure(),
-        ...attributionJson(selectedModel, attribution()),
+        ...jsonMeta(),
       },
       { status: 502, headers: headersNow() }
     );

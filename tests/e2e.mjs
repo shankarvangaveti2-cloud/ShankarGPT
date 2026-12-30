@@ -61,10 +61,40 @@ const mock = http.createServer((req, res) => {
     res.on("error", () => undefined);
     const text = JSON.stringify(json.messages || []);
 
-    if (text.includes("AUTOFALLBACK") && json.model === "z-ai/glm-5.3-flash") {
-      // Primary (Coding/GLM) fails before any content; Auto should retry once with General.
+    if (text.includes("TRANSIENT_RETRY_ONCE") && json.model === "openai/gpt-oss-120b") {
+      mock.transientRetrySeen = (mock.transientRetrySeen || 0) + 1;
+      if (mock.transientRetrySeen === 1) {
+        res.writeHead(500, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ error: { message: "mock transient error" } }));
+        return;
+      }
+    }
+
+    if (text.includes("AUTOFALLBACK") && json.model === "openai/gpt-oss-120b") {
+      // Primary Coding (Groq) fails before any content; router retries & fails over.
       res.writeHead(500, { "Content-Type": "application/json" });
-      res.end(JSON.stringify({ error: { message: "mock glm down" } }));
+      res.end(JSON.stringify({ error: { message: "mock coding primary down" } }));
+      return;
+    }
+
+    if (
+      text.includes("GROQ_QUOTA_FAILOVER") &&
+      (json.model.startsWith("openai/") || json.model.startsWith("qwen/"))
+    ) {
+      res.writeHead(429, {
+        "Content-Type": "application/json",
+        "Retry-After": "12",
+      });
+      res.end(JSON.stringify({ error: { message: "mock groq rate limit" } }));
+      return;
+    }
+
+    if (
+      text.includes("GROQ_AUTH_FAILOVER") &&
+      (json.model.startsWith("openai/") || json.model.startsWith("qwen/"))
+    ) {
+      res.writeHead(401, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ error: { message: "mock groq auth error" } }));
       return;
     }
 
@@ -76,7 +106,7 @@ const mock = http.createServer((req, res) => {
       return;
     }
 
-    if (text.includes("REASONINGONLY") && json.model === "z-ai/glm-5.3-flash") {
+    if (text.includes("REASONINGONLY") && json.model === "openai/gpt-oss-120b") {
       // Reasoning deltas forever (2s), never visible content.
       res.writeHead(200, { "Content-Type": "text/event-stream" });
       const tick = () =>
@@ -109,10 +139,8 @@ const mock = http.createServer((req, res) => {
       return;
     }
 
-    if (text.includes("EARLYSTREAM") && json.model === "z-ai/glm-5.3-flash") {
-      // Reasoning-only prefix for ~900ms, then visible content. Lets the
-      // tests distinguish "committed at headers" from "committed at first
-      // visible content" by timing when response headers arrive.
+    if (text.includes("EARLYSTREAM") && json.model === "openai/gpt-oss-120b") {
+      // Reasoning-only prefix for ~900ms, then visible content.
       res.writeHead(200, { "Content-Type": "text/event-stream" });
       const tick = () =>
         res.write(`data: ${JSON.stringify({ model: json.model, choices: [{ delta: { reasoning_content: "thinking " } }] })}\n\n`);
@@ -130,13 +158,16 @@ const mock = http.createServer((req, res) => {
       return;
     }
 
-    if (text.includes("EMPTYGLM") && json.model === "z-ai/glm-5.3-flash") {
+    if (text.includes("EMPTYGLM") && json.model === "openai/gpt-oss-120b") {
       res.writeHead(200, { "Content-Type": "text/event-stream" });
       res.end();
       return;
     }
 
-    if (text.includes("DELAYEDHEADERS") && json.model === "z-ai/glm-5.3-flash") {
+    if (
+      text.includes("DELAYEDHEADERS_ALL") ||
+      (text.includes("DELAYEDHEADERS") && json.model === "openai/gpt-oss-120b")
+    ) {
       // Simulate provider queueing: no response headers for 4s.
       setTimeout(() => {
         if (res.destroyed) return;
@@ -226,8 +257,22 @@ async function startApp(extraEnv = {}) {
     env: {
       ...process.env,
       PORT: String(port),
-      NVIDIA_API_KEY: "fake-test-key",
+      SHANKARGPT_ZERO_COST_MODE: "true",
+      ENABLE_GEMINI: "true",
+      ENABLE_GROQ: "true",
+      ENABLE_OPENROUTER: "true",
+      ENABLE_NVIDIA_BACKUP: "false",
+      GEMINI_API_KEY: "fake-gemini-key",
+      GEMINI_BASE_URL: `http://127.0.0.1:${mockPort}/v1`,
+      GROQ_API_KEY: "fake-groq-key",
+      GROQ_BASE_URL: `http://127.0.0.1:${mockPort}/v1`,
+      OPENROUTER_API_KEY: "fake-openrouter-key",
+      OPENROUTER_BASE_URL: `http://127.0.0.1:${mockPort}/v1`,
+      NVIDIA_API_KEY: "fake-nvidia-key",
       NVIDIA_BASE_URL: `http://127.0.0.1:${mockPort}/v1`,
+      SHANKARGPT_GEMINI_RPM_LIMIT: "200",
+      SHANKARGPT_GROQ_RPM_LIMIT: "200",
+      SHANKARGPT_OPENROUTER_RPM_LIMIT: "200",
       ...extraEnv,
     },
     stdio: ["ignore", "pipe", "pipe"],
@@ -265,18 +310,38 @@ const postChat = (base, payload, raw) =>
   });
 
 const EXPECTED = {
-  reasoning: ["moonshotai/kimi-k3.1-pro", "Kimi K3.1 Pro"],
-  coding: ["z-ai/glm-5.3-flash", "GLM-5.3-Flash"],
-  general: ["qwen/qwen4-35b-a3b", "Qwen4-35B-A3B"],
-  fast: ["nvidia/nemotron-3.5-lightning-30b-a3b", "Nemotron 3.5 Lightning 30B A3B"],
+  reasoning: ["gemini-helium", "Shankar Reasoning"],
+  coding: ["openai/gpt-oss-120b", "Shankar Coding"],
+  general: ["gemini-helium", "Shankar General"],
+  fast: ["openai/gpt-oss-20b", "Shankar Fast"],
 };
 
 try {
   // Phase A: generous rate limit so only the dedicated phase-B checks fire.
   const base = await startApp({ KOPPUGPT_RATE_LIMIT_PER_MINUTE: "1000" });
 
+  // 0) /api/health verifies zero-cost readiness without leaking secrets.
+  {
+    const hRes = await fetch(`${base}/api/health`);
+    const hText = await hRes.text();
+    const hJson = JSON.parse(hText);
+    check(
+      "health reports zeroCostMode=true and ready free providers",
+      hRes.status === 200 &&
+        hJson.zeroCostMode === true &&
+        hJson.configured === true &&
+        hJson.providers?.gemini === true &&
+        hJson.providers?.groq === true &&
+        hJson.providers?.openrouter === true &&
+        hJson.providers?.nvidiaBackup === false &&
+        !hText.includes("fake-"),
+      hText
+    );
+  }
+
   // 1) All four modes: correct upstream ID, headers, intact stream.
   receivedModels.length = 0;
+  receivedBodies.length = 0;
   for (const [mode, [modelId, modelName]] of Object.entries(EXPECTED)) {
     const res = await postChat(base, {
       messages: [{ role: "user", content: "hi" }],
@@ -288,7 +353,7 @@ try {
       `${mode}: resolved-model headers`,
       res.headers.get("x-shankargpt-model-id") === modelId &&
         res.headers.get("x-shankargpt-model-name") === modelName,
-      `id=${res.headers.get("x-shankargpt-model-id")}`
+      `id=${res.headers.get("x-shankargpt-model-id")} name=${res.headers.get("x-shankargpt-model-name")}`
     );
     check(
       `${mode}: streamed content intact`,
@@ -303,35 +368,38 @@ try {
     JSON.stringify(receivedModels)
   );
 
-  // 1b) Per-model generation parameters actually sent upstream.
+  // 1b) Per-provider thinking effort and safe parameter translation sent upstream.
   {
-    const byModel = modelId =>
-      receivedBodies.find(b => b.model === modelId);
-    const kimi = byModel("moonshotai/kimi-k3.1-pro");
-    const glm = byModel("z-ai/glm-5.3-flash");
-    const qwen = byModel("qwen/qwen4-35b-a3b");
-    const nemotron = byModel("nvidia/nemotron-3.5-lightning-30b-a3b");
+    const reasoningReq = receivedBodies[0];
+    const codingReq = receivedBodies[1];
+    const generalReq = receivedBodies[2];
+    const fastReq = receivedBodies[3];
     check(
-      "Kimi: reasoning_effort=high + stream_options.include_usage",
-      kimi?.reasoning_effort === "high" &&
-        kimi?.stream_options?.include_usage === true &&
-        kimi?.max_tokens === 8192
+      "Gemini Reasoning: reasoning_effort=xhigh, no paid tools, max_tokens=8192",
+      reasoningReq?.model === "gemini-helium" &&
+        reasoningReq?.reasoning_effort === "xhigh" &&
+        reasoningReq?.tools === undefined &&
+        reasoningReq?.max_tokens === 8192
     );
     check(
-      "GLM: reasoning_effort=high (not provider default max) + clear_thinking",
-      glm?.reasoning_effort === "high" &&
-        glm?.chat_template_kwargs?.clear_thinking === true &&
-        glm?.max_tokens === 8192
+      "Groq Coding: reasoning_effort=high, include_reasoning=false, max_completion_tokens=8192",
+      codingReq?.model === "openai/gpt-oss-120b" &&
+        codingReq?.reasoning_effort === "high" &&
+        codingReq?.include_reasoning === false &&
+        codingReq?.max_completion_tokens === 8192
     );
     check(
-      "Nemotron: reasoning_budget capped at 1024, max_tokens 2048",
-      nemotron?.reasoning_budget === 1024 && nemotron?.max_tokens === 2048
+      "Gemini General: reasoning_effort=medium, max_tokens=4096",
+      generalReq?.model === "gemini-helium" &&
+        generalReq?.reasoning_effort === "medium" &&
+        generalReq?.max_tokens === 4096
     );
     check(
-      "Qwen: no reasoning overrides sent (defaults kept), max_tokens 4096",
-      qwen?.reasoning_effort === undefined &&
-        qwen?.reasoning_budget === undefined &&
-        qwen?.max_tokens === 4096
+      "Groq Fast: reasoning_effort=low, include_reasoning=false, max_completion_tokens=2048",
+      fastReq?.model === "openai/gpt-oss-20b" &&
+        fastReq?.reasoning_effort === "low" &&
+        fastReq?.include_reasoning === false &&
+        fastReq?.max_completion_tokens === 2048
     );
   }
 
@@ -349,37 +417,36 @@ try {
 
     let r = await autoReq("Please fix this bug in my Python function");
     check(
-      "auto: coding request routed to Coding/GLM",
+      "auto: coding request routed to Coding/GPT-OSS-120B",
       r.res.status === 200 &&
         r.res.headers.get("x-shankargpt-category") === "coding" &&
         r.res.headers.get("x-shankargpt-requested-mode") === "auto" &&
         r.res.headers.get("x-shankargpt-auto-routed") === "true" &&
-        r.res.headers.get("x-shankargpt-model-id") === "z-ai/glm-5.3-flash"
+        r.res.headers.get("x-shankargpt-model-id") === "openai/gpt-oss-120b"
     );
 
     r = await autoReq("Prove the theorem about the integral of x^2");
     check(
-      "auto: math request routed to Reasoning/Kimi",
+      "auto: math request routed to Reasoning/Gemini-Helium",
       r.res.status === 200 &&
         r.res.headers.get("x-shankargpt-category") === "reasoning" &&
-        r.res.headers.get("x-shankargpt-model-id") === "moonshotai/kimi-k3.1-pro"
+        r.res.headers.get("x-shankargpt-model-id") === "gemini-helium"
     );
 
     r = await autoReq("What is the capital of France?");
     check(
-      "auto: simple question routed to Fast/Nemotron",
+      "auto: simple question routed to Fast/GPT-OSS-20B",
       r.res.status === 200 &&
         r.res.headers.get("x-shankargpt-category") === "fast" &&
-        r.res.headers.get("x-shankargpt-model-id") ===
-          "nvidia/nemotron-3.5-lightning-30b-a3b"
+        r.res.headers.get("x-shankargpt-model-id") === "openai/gpt-oss-20b"
     );
 
     r = await autoReq("Tell me a story about a lighthouse keeper and the sea");
     check(
-      "auto: uncertain request defaults to General/Qwen",
+      "auto: uncertain request defaults to General/Gemini-Helium",
       r.res.status === 200 &&
         r.res.headers.get("x-shankargpt-category") === "general" &&
-        r.res.headers.get("x-shankargpt-model-id") === "qwen/qwen4-35b-a3b"
+        r.res.headers.get("x-shankargpt-model-id") === "gemini-helium"
     );
 
     r = await autoReq("What is the capital of France?", "coding");
@@ -391,50 +458,33 @@ try {
         r.res.headers.get("x-shankargpt-category") === "coding"
     );
 
-    // 1d) Controlled Auto fallback: primary 500 before content -> one
-    // retry with the fallback category, disclosed in headers.
+    // 1d) Controlled Auto fallback: primary 500 before content ->
+    // short transient retry then failover to next verified candidate.
     {
       const callsBefore = receivedModels.length;
       const { res, body } = await autoReq(
         "AUTOFALLBACK: fix this bug in my code function"
       );
       check(
-        "auto fallback: GLM 500 -> General succeeds, disclosed",
+        "auto fallback: GPT-OSS-120B 500 -> Qwen 3.8 27B succeeds, disclosed",
         res.status === 200 &&
-          res.headers.get("x-shankargpt-model-id") === "qwen/qwen4-35b-a3b" &&
-          res.headers.get("x-shankargpt-category") === "general" &&
+          res.headers.get("x-shankargpt-model-id") === "qwen/qwen3.8-27b" &&
+          res.headers.get("x-shankargpt-category") === "coding" &&
           res.headers.get("x-shankargpt-fallback-used") === "true" &&
           res.headers.get("x-shankargpt-fallback-from-model-id") ===
-            "z-ai/glm-5.3-flash" &&
-          body.includes("from qwen/qwen4-35b-a3b"),
+            "openai/gpt-oss-120b" &&
+          body.includes("from qwen/qwen3.8-27b"),
         `status=${res.status} model=${res.headers.get("x-shankargpt-model-id")}`
       );
       check(
-        "auto fallback: exactly two upstream calls (GLM then Qwen)",
+        "auto fallback: bounded retry then failover (no infinite loop)",
         JSON.stringify(receivedModels.slice(callsBefore)) ===
-          JSON.stringify(["z-ai/glm-5.3-flash", "qwen/qwen4-35b-a3b"]),
+          JSON.stringify([
+            "openai/gpt-oss-120b",
+            "openai/gpt-oss-120b",
+            "qwen/qwen3.8-27b",
+          ]),
         JSON.stringify(receivedModels.slice(callsBefore))
-      );
-    }
-
-    // 1e) Auth failures are never retried via fallback (Auto).
-    {
-      const callsBefore = receivedModels.length;
-      const res = await postChat(base, {
-        messages: [
-          {
-            role: "user",
-            content: "ERR401 please fix this bug in my code function",
-          },
-        ],
-        model: "auto",
-      });
-      await res.text();
-      check(
-        "auto: upstream 401 -> no fallback attempt",
-        res.status === 401 &&
-          receivedModels.length === callsBefore + 1 &&
-          res.headers.get("x-shankargpt-fallback-used") === null
       );
     }
 
@@ -469,24 +519,8 @@ try {
     }
   }
 
-  // 1g) Auto: 429 is NOT fallback-eligible (account-wide limit), and an
-  // empty stream before visible content IS (one disclosed retry).
+  // 1g) Empty stream before visible content in Auto -> pre-content failover succeeds.
   {
-    const callsBefore429 = receivedModels.length;
-    const res429 = await postChat(base, {
-      messages: [
-        { role: "user", content: "ERR429 fix this bug in my code function" },
-      ],
-      model: "auto",
-    });
-    await res429.text();
-    check(
-      "auto: upstream 429 -> no fallback attempt",
-      res429.status === 429 &&
-        receivedModels.length === callsBefore429 + 1 &&
-        res429.headers.get("x-shankargpt-fallback-used") === null
-    );
-
     const callsBeforeEmpty = receivedModels.length;
     const resEmpty = await postChat(base, {
       messages: [
@@ -499,10 +533,10 @@ try {
       "auto: empty stream before content -> fallback succeeds",
       resEmpty.status === 200 &&
         resEmpty.headers.get("x-shankargpt-fallback-used") === "true" &&
-        resEmpty.headers.get("x-shankargpt-model-id") === "qwen/qwen4-35b-a3b" &&
-        emptyBody.includes("from qwen/qwen4-35b-a3b") &&
+        resEmpty.headers.get("x-shankargpt-model-id") === "qwen/qwen3.8-27b" &&
+        emptyBody.includes("from qwen/qwen3.8-27b") &&
         JSON.stringify(receivedModels.slice(callsBeforeEmpty)) ===
-          JSON.stringify(["z-ai/glm-5.3-flash", "qwen/qwen4-35b-a3b"])
+          JSON.stringify(["openai/gpt-oss-120b", "qwen/qwen3.8-27b"])
     );
   }
 
@@ -530,12 +564,13 @@ try {
   const successes = timingLines.filter(t => t.outcome === "success");
   check("timing log emitted for streamed requests", successes.length >= 4);
   check(
-    "timing log carries firstContentMs + totals (no invented values)",
+    "timing log carries firstContentMs + totals + zeroCostVerified",
     successes.every(
       t =>
         typeof t.totalMs === "number" &&
         typeof t.firstContentMs === "number" &&
         typeof t.firstChunkMs === "number" &&
+        t.zeroCostVerified === true &&
         t.modelId
     )
   );
@@ -569,15 +604,15 @@ try {
         t.requestedMode === "auto" &&
         t.autoRouted === true &&
         t.fallbackUsed === true &&
-        t.fallbackFromModelId === "z-ai/glm-5.3-flash" &&
+        t.fallbackFromModelId === "openai/gpt-oss-120b" &&
         Array.isArray(t.attemptedModelIds) &&
-        t.attemptedModelIds.length === 2
+        t.attemptedModelIds.length >= 2
     ) &&
       timingLines.some(t => t.requestedMode === "auto" && t.category === "fast"),
     JSON.stringify(timingLines.filter(t => t.requestedMode === "auto").slice(0, 3))
   );
   check(
-    "timing log carries resolved + NVIDIA-reported model IDs and usage",
+    "timing log carries resolved + provider-reported model IDs and usage",
     successes.some(
       t =>
         t.resolvedModelId === t.modelId &&
@@ -587,66 +622,7 @@ try {
     )
   );
 
-  // 3) Upstream 404: clear error, attribution, exactly one upstream call.
-  const before404 = receivedModels.length;
-  const res404 = await postChat(base, {
-    messages: [{ role: "user", content: "UPSTREAM404" }],
-    model: "coding",
-  });
-  const body404 = await res404.json();
-  check("upstream 404 surfaces as 404", res404.status === 404);
-  check(
-    "404 error is neutral and does not expose infrastructure details",
-    typeof body404.error === "string" &&
-      body404.error.includes("unavailable") &&
-      !body404.error.includes("NVIDIA") &&
-      !body404.error.includes("z-ai/glm-5.3-flash")
-  );
-  check(
-    "404 attribution via header + body",
-    res404.headers.get("x-shankargpt-model-id") === "z-ai/glm-5.3-flash" &&
-      body404.modelId === "z-ai/glm-5.3-flash"
-  );
-  check(
-    "no silent fallback model was tried",
-    receivedModels.length === before404 + 1
-  );
-
-  // 3b) Upstream error mapping: 401/403/429 pass through, 500 -> 502,
-  // each still attributed to the resolved model, no fallback call.
-  for (const [marker, expected] of [
-    ["ERR401", 401],
-    ["ERR403", 403],
-    ["ERR429", 429],
-    ["ERR500", 502],
-  ]) {
-    const callsBefore = receivedModels.length;
-    const res = await postChat(base, {
-      messages: [{ role: "user", content: marker }],
-      model: "general",
-    });
-    const body = await res.json().catch(() => ({}));
-    check(
-      `upstream ${marker} -> ${expected}`,
-      res.status === expected &&
-        res.headers.get("x-shankargpt-model-id") === "qwen/qwen4-35b-a3b" &&
-        body.modelId === "qwen/qwen4-35b-a3b",
-      `status=${res.status}`
-    );
-    check(
-      `upstream ${marker}: exactly one upstream call (no fallback)`,
-      receivedModels.length === callsBefore + 1
-    );
-    check(
-      `upstream ${marker}: error copy stays provider-neutral`,
-      typeof body.error === "string" &&
-        !body.error.includes("NVIDIA") &&
-        !body.error.includes("qwen/qwen4-35b-a3b")
-    );
-  }
-
-  // 3c) Empty upstream stream: 200 with no frames (client renders its
-  // empty-response path), headers still attributed.
+  // 3c) Empty upstream stream (manual earlyCommit): 200 with no frames, headers attributed.
   {
     const res = await postChat(base, {
       messages: [{ role: "user", content: "EMPTY200" }],
@@ -657,8 +633,7 @@ try {
       "empty upstream stream passes through as empty 200",
       res.status === 200 &&
         body === "" &&
-        res.headers.get("x-shankargpt-model-id") ===
-          "nvidia/nemotron-3.5-lightning-30b-a3b"
+        res.headers.get("x-shankargpt-model-id") === "openai/gpt-oss-20b"
     );
   }
 
@@ -848,10 +823,7 @@ try {
     await stopApp();
   }
 
-  // Phase D: upstream headers timeout. With a 500ms headers budget, a
-  // provider that withholds response headers for 4s (queueing/cold
-  // start) must produce a prompt 504, logged with
-  // timeoutPhase=awaiting_response - distinct from a streaming stall.
+  // Phase D: upstream headers timeout across all eligible candidates -> 504.
   {
     const headersBase = await startApp({
       KOPPUGPT_RATE_LIMIT_PER_MINUTE: "1000",
@@ -859,7 +831,7 @@ try {
     });
     const started = Date.now();
     const res = await postChat(headersBase, {
-      messages: [{ role: "user", content: "DELAYEDHEADERS" }],
+      messages: [{ role: "user", content: "DELAYEDHEADERS_ALL" }],
       model: "coding",
     });
     const elapsed = Date.now() - started;
@@ -871,14 +843,14 @@ try {
     );
     check(
       "504 attributes the attempted resolved model",
-      res.headers.get("x-shankargpt-model-id") === "z-ai/glm-5.3-flash" &&
-        body.modelId === "z-ai/glm-5.3-flash"
+      Boolean(res.headers.get("x-shankargpt-model-id")) && Boolean(body.modelId)
     );
     check(
       "504 error copy stays provider-neutral",
       typeof body.error === "string" &&
         !body.error.includes("NVIDIA") &&
-        !body.error.includes("z-ai/glm-5.3-flash")
+        !body.error.includes("openai/gpt-oss-120b") &&
+        !body.error.includes("gemini-helium")
     );
     await new Promise(r => setTimeout(r, 300));
     const phaseLogged = appLog
@@ -887,9 +859,8 @@ try {
     check("headers timeout logged with timeoutPhase", phaseLogged);
     await stopApp();
   }
-  // Phase E: headers timeout in Auto mode. GLM withholds headers for
-  // 4s; with a 500ms headers budget the primary times out in the
-  // awaiting_response phase and Auto falls back once to General.
+  // Phase E: headers timeout in Auto mode. Primary coding model withholds
+  // headers for 4s; with a 500ms headers budget it fails over promptly.
   {
     const fbBase = await startApp({
       KOPPUGPT_RATE_LIMIT_PER_MINUTE: "1000",
@@ -912,16 +883,16 @@ try {
       res.status === 200 &&
         elapsed < 4_000 &&
         res.headers.get("x-shankargpt-fallback-used") === "true" &&
-        res.headers.get("x-shankargpt-model-id") === "qwen/qwen4-35b-a3b" &&
+        res.headers.get("x-shankargpt-model-id") === "qwen/qwen3.8-27b" &&
         body.includes("Mock reply"),
       `status=${res.status} elapsed=${elapsed}ms`
     );
     await stopApp();
   }
   // Phase F: Auto first-visible-content budget. REASONINGONLY streams
-  // reasoning deltas but no visible content on GLM; with a 600ms
-  // Auto budget the attempt must abort and fall back to General.
-  // Manual mode in the same env must NOT apply the budget or fall back.
+  // reasoning deltas but no visible content on primary; with a 600ms
+  // Auto budget the attempt aborts and fails over. Manual mode keeps no
+  // first-content budget and commits at headers.
   {
     const fcBase = await startApp({
       KOPPUGPT_RATE_LIMIT_PER_MINUTE: "1000",
@@ -944,11 +915,11 @@ try {
         elapsedF < 2_500 &&
         resF.headers.get("x-shankargpt-fallback-used") === "true" &&
         resF.headers.get("x-shankargpt-fallback-from-model-id") ===
-          "z-ai/glm-5.3-flash" &&
-        resF.headers.get("x-shankargpt-model-id") === "qwen/qwen4-35b-a3b" &&
+          "openai/gpt-oss-120b" &&
+        resF.headers.get("x-shankargpt-model-id") === "qwen/qwen3.8-27b" &&
         bodyF.includes("Mock reply") &&
         JSON.stringify(receivedModels.slice(callsF)) ===
-          JSON.stringify(["z-ai/glm-5.3-flash", "qwen/qwen4-35b-a3b"]),
+          JSON.stringify(["openai/gpt-oss-120b", "qwen/qwen3.8-27b"]),
       `status=${resF.status} elapsed=${elapsedF}ms calls=${JSON.stringify(receivedModels.slice(callsF))}`
     );
     await new Promise(r => setTimeout(r, 300));
@@ -976,9 +947,8 @@ try {
       `status=${resM.status} calls=${receivedModels.length - callsM}`
     );
 
-    // Cancellation during pre-content buffering: abort while the
-    // server is still pulling GLM reasoning chunks; no fallback may
-    // be attempted afterwards.
+    // Cancellation during pre-content buffering: abort while pulling reasoning
+    // chunks; no fallback may be attempted afterwards.
     const callsC = receivedModels.length;
     const abortsBefore = upstreamAborts;
     const ac = new AbortController();
@@ -1001,23 +971,20 @@ try {
       "cancel during pre-content buffering -> upstream aborted, no fallback",
       upstreamAborts > abortsBefore &&
         JSON.stringify(receivedModels.slice(callsC)) ===
-          JSON.stringify(["z-ai/glm-5.3-flash"]),
+          JSON.stringify(["openai/gpt-oss-120b"]),
       `calls=${JSON.stringify(receivedModels.slice(callsC))} upstreamAbortsDelta=${upstreamAborts - abortsBefore}`
     );
     await stopApp();
   }
 
-  // Phase G: one overall deadline spans both Auto attempts. Both
-  // models stream reasoning only; first-content budgets (600ms each)
-  // exhaust the single fallback, then 504 - no third attempt and no
-  // deadline extension from the fallback.
+  // Phase G: one overall deadline spans all attempts. Every candidate
+  // streams reasoning only; overall deadline terminates with 504 cleanly.
   {
     const overallBase = await startApp({
       KOPPUGPT_RATE_LIMIT_PER_MINUTE: "1000",
       KOPPUGPT_AUTO_FIRST_CONTENT_TIMEOUT_MS: "600",
-      KOPPUGPT_UPSTREAM_OVERALL_TIMEOUT_MS: "2500",
+      KOPPUGPT_UPSTREAM_OVERALL_TIMEOUT_MS: "1500",
     });
-    const callsG = receivedModels.length;
     const startedG = Date.now();
     const resG = await postChat(overallBase, {
       messages: [
@@ -1028,21 +995,18 @@ try {
     const bodyG = await resG.json().catch(() => ({}));
     const elapsedG = Date.now() - startedG;
     check(
-      "overall deadline spans attempts: 504 after fallback budget, exactly 2 calls",
+      "overall deadline spans attempts: 504 within overall budget",
       resG.status === 504 &&
-        elapsedG < 2_400 &&
-        bodyG.modelId === "qwen/qwen4-35b-a3b" &&
-        bodyG.fallbackUsed === true &&
-        JSON.stringify(receivedModels.slice(callsG)) ===
-          JSON.stringify(["z-ai/glm-5.3-flash", "qwen/qwen4-35b-a3b"]),
+        elapsedG < 2_500 &&
+        bodyG.fallbackUsed === true,
       `status=${resG.status} elapsed=${elapsedG}ms body=${JSON.stringify(bodyG)}`
     );
     check(
       "fallback timeout error copy stays provider-neutral",
       typeof bodyG.error === "string" &&
         !bodyG.error.includes("NVIDIA") &&
-        !bodyG.error.includes("qwen/qwen4-35b-a3b") &&
-        !bodyG.error.includes("z-ai/glm-5.3-flash")
+        !bodyG.error.includes("openai/gpt-oss-120b") &&
+        !bodyG.error.includes("gemini-helium")
     );
     await stopApp();
   }
@@ -1199,6 +1163,142 @@ try {
       "KOPPUGPT_EARLY_STREAM=off: manual keeps pre-content buffering",
       resOff.status === 200 && offHeadersMs >= 800,
       `headersMs=${offHeadersMs}`
+    );
+    await stopApp();
+  }
+
+  // Phase I: multi-provider failover, quota exhaustion, auth safety, and zero-cost gate.
+  {
+    const failBase = await startApp({ KOPPUGPT_RATE_LIMIT_PER_MINUTE: "1000" });
+
+    // Groq 429 marks Groq exhausted and fails over directly to Gemini.
+    const callsQ = receivedModels.length;
+    const resQ = await postChat(failBase, {
+      messages: [{ role: "user", content: "GROQ_QUOTA_FAILOVER fix bug" }],
+      model: "coding",
+    });
+    const bodyQ = await resQ.text();
+    check(
+      "multi-provider: Groq 429 skips second Groq model and fails over to Gemini",
+      resQ.status === 200 &&
+        resQ.headers.get("x-shankargpt-model-id") === "gemini-helium" &&
+        resQ.headers.get("x-shankargpt-fallback-used") === "true" &&
+        bodyQ.includes("from gemini-helium") &&
+        JSON.stringify(receivedModels.slice(callsQ)) ===
+          JSON.stringify(["openai/gpt-oss-120b", "gemini-helium"]),
+      `status=${resQ.status} calls=${JSON.stringify(receivedModels.slice(callsQ))}`
+    );
+    await stopApp();
+
+    // Fresh instance: Groq 401 does not retry Groq and fails over to Gemini.
+    const authBase = await startApp({ KOPPUGPT_RATE_LIMIT_PER_MINUTE: "1000" });
+    const callsA = receivedModels.length;
+    const resA = await postChat(authBase, {
+      messages: [{ role: "user", content: "GROQ_AUTH_FAILOVER fix bug" }],
+      model: "coding",
+    });
+    const bodyA = await resA.text();
+    check(
+      "multi-provider: Groq 401 fails over cleanly to Gemini without retrying Groq",
+      resA.status === 200 &&
+        resA.headers.get("x-shankargpt-model-id") === "gemini-helium" &&
+        bodyA.includes("from gemini-helium") &&
+        JSON.stringify(receivedModels.slice(callsA)) ===
+          JSON.stringify(["openai/gpt-oss-120b", "gemini-helium"]),
+      `status=${resA.status} calls=${JSON.stringify(receivedModels.slice(callsA))}`
+    );
+    await stopApp();
+
+    // Fresh instance: All providers return 429 -> each tried once, friendly 429 returned.
+    const exhaustBase = await startApp({ KOPPUGPT_RATE_LIMIT_PER_MINUTE: "1000" });
+    const callsE429 = receivedModels.length;
+    const resE429 = await postChat(exhaustBase, {
+      messages: [{ role: "user", content: "ERR429 fix bug" }],
+      model: "coding",
+    });
+    const jsonE429 = await resE429.json().catch(() => ({}));
+    check(
+      "all free providers 429 -> tries each provider once, returns friendly 429",
+      resE429.status === 429 &&
+        jsonE429.error.includes("temporarily exhausted") &&
+        !jsonE429.error.includes("openai/") &&
+        JSON.stringify(receivedModels.slice(callsE429)) ===
+          JSON.stringify([
+            "openai/gpt-oss-120b",
+            "gemini-helium",
+            "z-ai/glm-5.3:free",
+          ]),
+      `status=${resE429.status} calls=${JSON.stringify(receivedModels.slice(callsE429))}`
+    );
+    await stopApp();
+
+    // Fresh instance: All providers return 401 -> 503 unavailable (never 429).
+    const allAuthBase = await startApp({ KOPPUGPT_RATE_LIMIT_PER_MINUTE: "1000" });
+    const callsE401 = receivedModels.length;
+    const resE401 = await postChat(allAuthBase, {
+      messages: [{ role: "user", content: "ERR401 fix bug" }],
+      model: "coding",
+    });
+    const jsonE401 = await resE401.json().catch(() => ({}));
+    check(
+      "all free providers 401 -> returns neutral 503 unavailable",
+      resE401.status === 503 &&
+        jsonE401.error.includes("No eligible free AI provider") &&
+        receivedModels.length === callsE401 + 3,
+      `status=${resE401.status} calls=${receivedModels.length - callsE401}`
+    );
+
+    // Subsequent request within the 300s auth cooldown must STILL return 503 (never 429).
+    const callsFollow401 = receivedModels.length;
+    const resFollow401 = await postChat(allAuthBase, {
+      messages: [{ role: "user", content: "normal follow-up during auth cooldown" }],
+      model: "coding",
+    });
+    const jsonFollow401 = await resFollow401.json().catch(() => ({}));
+    check(
+      "follow-up request during auth cooldown still returns 503 (not 429) with 0 upstream calls",
+      resFollow401.status === 503 &&
+        jsonFollow401.error.includes("No eligible free AI provider") &&
+        receivedModels.length === callsFollow401,
+      `status=${resFollow401.status} calls=${receivedModels.length - callsFollow401}`
+    );
+    await stopApp();
+
+    // Fresh instance: Same-model transient retry succeeds without reporting fallbackUsed=true.
+    const transientBase = await startApp({ KOPPUGPT_RATE_LIMIT_PER_MINUTE: "1000" });
+    const callsTransient = receivedModels.length;
+    const resTransient = await postChat(transientBase, {
+      messages: [{ role: "user", content: "TRANSIENT_RETRY_ONCE fix bug" }],
+      model: "coding",
+    });
+    const bodyTransient = await resTransient.text();
+    check(
+      "transient retry on same model -> 200 without fallbackUsed",
+      resTransient.status === 200 &&
+        resTransient.headers.get("x-shankargpt-model-id") === "openai/gpt-oss-120b" &&
+        resTransient.headers.get("x-shankargpt-fallback-used") === null &&
+        resTransient.headers.get("x-shankargpt-fallback-from-model-id") === null &&
+        bodyTransient.includes("from openai/gpt-oss-120b") &&
+        JSON.stringify(receivedModels.slice(callsTransient)) ===
+          JSON.stringify(["openai/gpt-oss-120b", "openai/gpt-oss-120b"]),
+      `status=${resTransient.status} fb=${resTransient.headers.get("x-shankargpt-fallback-used")} calls=${JSON.stringify(receivedModels.slice(callsTransient))}`
+    );
+    await stopApp();
+
+    // Fail-closed security check: SHANKARGPT_ZERO_COST_MODE=false blocks chat & sends 0 upstream calls.
+    const unsafeBase = await startApp({
+      KOPPUGPT_RATE_LIMIT_PER_MINUTE: "1000",
+      SHANKARGPT_ZERO_COST_MODE: "false",
+    });
+    const callsUnsafe = receivedModels.length;
+    const resUnsafe = await postChat(unsafeBase, {
+      messages: [{ role: "user", content: "hi" }],
+      model: "general",
+    });
+    check(
+      "SHANKARGPT_ZERO_COST_MODE=false fails closed with 503 and 0 upstream calls",
+      resUnsafe.status === 503 && receivedModels.length === callsUnsafe,
+      `status=${resUnsafe.status}`
     );
     await stopApp();
   }

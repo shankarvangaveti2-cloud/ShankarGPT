@@ -37,6 +37,8 @@
 // quality always requires human review.
 
 import { writeFileSync } from "node:fs";
+import path from "node:path";
+import { pathToFileURL } from "node:url";
 
 import { BENCHMARK_CANDIDATES } from "../lib/ai/models.ts";
 import {
@@ -387,6 +389,58 @@ async function scoreCodePrompt(code, harness) {
 }
 
 // --- One streaming request ------------------------------------------------
+export function buildBenchmarkRequestBody(candidate, messages) {
+  const provider = candidate.provider || "nvidia";
+  const maxLimit = Math.min(
+    candidate.maxTokens ?? candidate.defaultMaxTokens ?? 2048,
+    candidate.maxOutputTokens ?? 65_536
+  );
+
+  if (provider === "groq") {
+    return {
+      model: candidate.id,
+      messages,
+      temperature: 0.6,
+      top_p: 0.95,
+      max_completion_tokens: maxLimit,
+      stream: true,
+      ...(candidate.params || {}),
+    };
+  }
+
+  if (provider === "gemini") {
+    return {
+      model: candidate.id,
+      messages,
+      max_tokens: maxLimit,
+      stream: true,
+      stream_options: { include_usage: true },
+      ...(candidate.params || {}),
+    };
+  }
+
+  if (provider === "openrouter") {
+    return {
+      model: candidate.id,
+      messages,
+      temperature: 0.6,
+      max_tokens: maxLimit,
+      stream: true,
+      provider: { allow_fallbacks: false },
+      ...(candidate.params || {}),
+    };
+  }
+
+  return {
+    model: candidate.id,
+    messages,
+    temperature: 0.6,
+    max_tokens: maxLimit,
+    stream: true,
+    ...(candidate.params || {}),
+  };
+}
+
 async function runRequest({ baseURL, apiKey, candidate, prompt, timeoutMs, executeCode }) {
   const controller = new AbortController();
   const startedAt = Date.now();
@@ -410,21 +464,18 @@ async function runRequest({ baseURL, apiKey, candidate, prompt, timeoutMs, execu
     answerExcerpt: null,
   };
   try {
+    const headers = {
+      Authorization: `Bearer ${apiKey}`,
+      "Content-Type": "application/json",
+      Accept: "text/event-stream",
+      ...(candidate.provider === "openrouter" ? { "X-Title": "ShankarGPT" } : {}),
+    };
     const res = await fetch(`${baseURL}/chat/completions`, {
       method: "POST",
-      headers: {
-        Authorization: `Bearer ${apiKey}`,
-        "Content-Type": "application/json",
-        Accept: "text/event-stream",
-      },
-      body: JSON.stringify({
-        model: candidate.id,
-        messages: [SYSTEM, ...prompt.messages],
-        temperature: 0.6,
-        max_tokens: 2048,
-        stream: true,
-        ...candidate.params,
-      }),
+      headers,
+      body: JSON.stringify(
+        buildBenchmarkRequestBody(candidate, [SYSTEM, ...prompt.messages])
+      ),
       signal: controller.signal,
     });
     result.headersMs = Date.now() - startedAt;
@@ -461,7 +512,10 @@ async function runRequest({ baseURL, apiKey, candidate, prompt, timeoutMs, execu
             if (result.firstContentMs === null) result.firstContentMs = Date.now() - startedAt;
             text += delta.content;
           }
-          if (typeof delta?.reasoning_content === "string" && delta.reasoning_content) {
+          if (
+            (typeof delta?.reasoning_content === "string" && delta.reasoning_content) ||
+            (typeof delta?.reasoning === "string" && delta.reasoning)
+          ) {
             if (result.firstReasoningMs === null) result.firstReasoningMs = Date.now() - startedAt;
           }
           if (typeof event?.usage?.completion_tokens === "number") result.completionTokens = event.usage.completion_tokens;
@@ -733,52 +787,94 @@ async function main() {
     args.nemotronBudget
   );
   const prompts = selectPrompts(args.prompts);
-  const baseURL = (process.env.NVIDIA_BASE_URL || "https://integrate.api.nvidia.com/v1").replace(/\/$/, "");
-  const isLiveNvidia = /integrate\.api\.nvidia\.com/.test(baseURL);
-  const runKind = isLiveNvidia ? "live_nvidia" : "local_mock";
+
+  const resolveCandidateTarget = candidate => {
+    const provider = candidate.provider || "nvidia";
+    const keyMap = {
+      gemini: {
+        apiKey: process.env.GEMINI_API_KEY?.trim() || "",
+        baseURL: (
+          process.env.GEMINI_BASE_URL ||
+          "https://generativelanguage.googleapis.com/v1beta/openai"
+        ).replace(/\/$/, ""),
+      },
+      groq: {
+        apiKey: process.env.GROQ_API_KEY?.trim() || "",
+        baseURL: (
+          process.env.GROQ_BASE_URL || "https://api.groq.com/openai/v1"
+        ).replace(/\/$/, ""),
+      },
+      openrouter: {
+        apiKey: process.env.OPENROUTER_API_KEY?.trim() || "",
+        baseURL: (
+          process.env.OPENROUTER_BASE_URL || "https://openrouter.ai/api/v1"
+        ).replace(/\/$/, ""),
+      },
+      nvidia: {
+        apiKey: process.env.NVIDIA_API_KEY?.trim() || "",
+        baseURL: (
+          process.env.NVIDIA_BASE_URL || "https://integrate.api.nvidia.com/v1"
+        ).replace(/\/$/, ""),
+      },
+    };
+    return keyMap[provider] || keyMap.nvidia;
+  };
+
+  const anyMock = candidates.some(c =>
+    /localhost|127\.0\.0\.1/.test(resolveCandidateTarget(c).baseURL)
+  );
+  const runKind = anyMock ? "local_mock" : "live_free_tier";
 
   const planRequests =
     candidates.length * (args.warmup + prompts.length * args.reps);
   if (args.dryRun) {
     console.log("Benchmark plan (dry run - no network calls):");
-    for (const c of candidates) console.log(`  - ${c.id} [${c.status}] params=${JSON.stringify(c.params)}`);
+    for (const c of candidates) {
+      const target = resolveCandidateTarget(c);
+      console.log(
+        `  - ${c.provider}:${c.id} [${c.status}] endpoint=${target.baseURL} params=${JSON.stringify(c.params)}`
+      );
+    }
     console.log(`  prompts: ${prompts.map(p => p.id).join(", ")}`);
     console.log(`  warmup/candidate: ${args.warmup}, reps: ${args.reps}, timeout: ${args.timeoutMs}ms, executeCode: ${args.executeCode}`);
-    console.log(`  reasoning A/B: glm-effort=${args.glmEffort}, kimi-effort=${args.kimiEffort}, nemotron-budget=${args.nemotronBudget || "production"}`);
     console.log(`  code execution: Docker sandbox only (fail-closed if unavailable)`);
     console.log(`  total requests if run live: ${planRequests}`);
-    console.log(`  runKind would be: ${runKind} (base URL ${baseURL})`);
+    console.log(`  runKind would be: ${runKind}`);
     console.log(`  NOTE: reps=${args.reps} per prompt is ${args.reps >= 5 ? "promotion-grade" : "EXPLORATORY"}; use --reps 5 for promotion decisions.`);
     return;
   }
 
-  const apiKey = process.env.NVIDIA_API_KEY;
-  if (!apiKey) {
+  const runnableCandidates = candidates.filter(c => {
+    const target = resolveCandidateTarget(c);
+    return Boolean(target.apiKey) && c.pricing?.verifiedFreeTier === true;
+  });
+
+  if (runnableCandidates.length === 0) {
     const report = {
       status: "not_executed_no_api_key",
       runKind: "not_executed",
       generatedAt: new Date().toISOString(),
-      baseURL,
-      plannedCandidates: candidates.map(c => c.id),
+      plannedCandidates: candidates.map(c => `${c.provider}:${c.id}`),
       plannedPrompts: prompts.map(p => p.id),
       reps: args.reps,
       plannedRequests: planRequests,
-      note: "Set NVIDIA_API_KEY in the environment and re-run. No requests were made.",
+      note: "Configure at least one verified zero-cost provider key (GEMINI_API_KEY, GROQ_API_KEY, or OPENROUTER_API_KEY). No requests were made.",
     };
     writeFileSync(args.output, JSON.stringify(report, null, 2));
     console.error(
-      `NVIDIA_API_KEY is not set - benchmark NOT executed. Wrote ${args.output} with status=not_executed_no_api_key.`
+      `No free-tier provider API keys set - benchmark NOT executed. Wrote ${args.output} with status=not_executed_no_api_key.`
     );
     process.exit(2);
   }
 
   const aggregates = [];
-  for (const candidate of candidates) {
+  for (const candidate of runnableCandidates) {
+    const target = resolveCandidateTarget(candidate);
     const runs = [];
     for (let w = 0; w < args.warmup; w++) {
       await runRequest({
-        baseURL,
-        apiKey,
+        baseURL: target.baseURL,
+        apiKey: target.apiKey,
         candidate,
         prompt: {
           id: "__warmup__",
@@ -792,8 +888,8 @@ async function main() {
     for (let rep = 0; rep < args.reps; rep++) {
       for (const prompt of prompts) {
         const run = await runRequest({
-          baseURL,
-          apiKey,
+          baseURL: target.baseURL,
+          apiKey: target.apiKey,
           candidate,
           prompt,
           timeoutMs: args.timeoutMs,
@@ -801,7 +897,7 @@ async function main() {
         });
         runs.push(run);
         console.log(
-          `${candidate.id} ${prompt.id} rep${rep + 1}: ${run.ok ? "ok" : run.errorKind} ` +
+          `${candidate.provider}:${candidate.id} ${prompt.id} rep${rep + 1}: ${run.ok ? "ok" : run.errorKind} ` +
           `firstContent=${run.firstContentMs ?? "-"}ms total=${run.totalMs ?? "-"}ms ` +
           `code=${run.correctness?.codeStatus ?? "n/a"}`
         );
@@ -815,7 +911,6 @@ async function main() {
     status: "executed",
     runKind,
     generatedAt: new Date().toISOString(),
-    baseURL,
     config: {
       reps: args.reps,
       warmup: args.warmup,
@@ -866,8 +961,14 @@ async function main() {
   }
 }
 
-main().catch(error => {
-  console.error(`Benchmark failed: ${error instanceof Error ? error.message : "unknown_error"}`);
-  process.exit(1);
-});
+const isDirectRun =
+  process.argv[1] &&
+  pathToFileURL(path.resolve(process.argv[1])).href === import.meta.url;
+
+if (isDirectRun) {
+  main().catch(error => {
+    console.error(`Benchmark failed: ${error instanceof Error ? error.message : "unknown_error"}`);
+    process.exit(1);
+  });
+}
 

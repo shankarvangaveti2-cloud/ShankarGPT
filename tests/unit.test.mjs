@@ -24,16 +24,17 @@ const titles = await import("../lib/titles.ts");
 const editing = await import("../lib/conversationEditing.ts");
 const bulk = await import("../lib/bulkConversations.ts");
 
-test("all four categories resolve to their exact NVIDIA model IDs", () => {
-  assert.equal(resolveModel("reasoning")?.id, "moonshotai/kimi-k3.1-pro");
-  assert.equal(resolveModel("coding")?.id, "z-ai/glm-5.3-flash");
-  assert.equal(resolveModel("general")?.id, "qwen/qwen4-35b-a3b");
-  assert.equal(
-    resolveModel("fast")?.id,
-    "nvidia/nemotron-3.5-lightning-30b-a3b"
-  );
+test("all four categories resolve to their verified zero-cost primary model IDs", () => {
+  assert.equal(resolveModel("reasoning")?.id, "gemini-helium");
+  assert.equal(resolveModel("coding")?.id, "openai/gpt-oss-120b");
+  assert.equal(resolveModel("general")?.id, "gemini-helium");
+  assert.equal(resolveModel("fast")?.id, "openai/gpt-oss-20b");
   for (const category of Object.keys(AVAILABLE_MODELS)) {
-    assert.equal(resolveModel(category)?.displayName.length > 0, true);
+    const resolved = resolveModel(category);
+    assert.equal(resolved?.displayName.length > 0, true);
+    assert.equal(resolved?.pricing.verifiedFreeTier, true);
+    assert.equal(resolved?.pricing.promptUsdPer1M, 0);
+    assert.equal(resolved?.pricing.completionUsdPer1M, 0);
     assert.equal(isModelCategory(category), true);
   }
 });
@@ -214,28 +215,51 @@ test("per-model output limits are wired into the catalog", async () => {
   assert.equal(modelsModule.AVAILABLE_MODELS.fast.maxTokens, 2048);
 });
 
-test("per-model generation params override harmful provider defaults", async () => {
-  const { AVAILABLE_MODELS } = await import("../lib/ai/models.ts");
-
-  // GLM defaults to reasoning_effort=max upstream; we request high and
-  // pass NVIDIA-recommended clear_thinking for chat use.
-  assert.equal(AVAILABLE_MODELS.coding.reasoningEffort, "high");
-  assert.equal(
-    AVAILABLE_MODELS.coding.chatTemplateKwargs?.clear_thinking,
-    true
+test("per-model ThinkingEffort parameters translate safely without unsupported fields", async () => {
+  const { getRegisteredModel, mapThinkingEffortParams } = await import(
+    "../lib/ai/model-registry.ts"
   );
 
-  // Kimi (Reasoning): explicit high effort + usage in stream.
-  assert.equal(AVAILABLE_MODELS.reasoning.reasoningEffort, "high");
-  assert.equal(AVAILABLE_MODELS.reasoning.includeUsageInStream, true);
+  const helium = getRegisteredModel("gemini", "gemini-helium");
+  assert.deepEqual(mapThinkingEffortParams(helium, "MAXIMUM"), {
+    reasoning_effort: "xhigh",
+  });
+  assert.deepEqual(mapThinkingEffortParams(helium, "LOW"), {
+    reasoning_effort: "minimal",
+  });
 
-  // Nemotron (Fast): reasoning_budget default is 16384; capped.
-  assert.equal(AVAILABLE_MODELS.fast.reasoningBudget, 1024);
+  // gemini-3.8-flash rejects "minimal" upstream; maps LOW -> "low".
+  const flash = getRegisteredModel("gemini", "gemini-3.8-flash");
+  assert.deepEqual(mapThinkingEffortParams(flash, "LOW"), {
+    reasoning_effort: "low",
+  });
 
-  // Qwen (General): deliberate no overrides (measured fast as-is).
-  assert.equal(AVAILABLE_MODELS.general.reasoningEffort, undefined);
-  assert.equal(AVAILABLE_MODELS.general.reasoningBudget, undefined);
-  assert.equal(AVAILABLE_MODELS.general.chatTemplateKwargs, undefined);
+  // Groq GPT-OSS uses include_reasoning: false (never reasoning_format).
+  const gptOss120 = getRegisteredModel("groq", "openai/gpt-oss-120b");
+  assert.deepEqual(mapThinkingEffortParams(gptOss120, "HIGH"), {
+    reasoning_effort: "high",
+    include_reasoning: false,
+  });
+
+  // Groq Qwen3 uses reasoning_format: "hidden" (mutually exclusive with include_reasoning).
+  const qwen3 = getRegisteredModel("groq", "qwen/qwen3.8-27b");
+  assert.deepEqual(mapThinkingEffortParams(qwen3, "LOW"), {
+    reasoning_effort: "none",
+    reasoning_format: "hidden",
+  });
+
+  // OpenRouter excludes private reasoning traces and honors effort vs toggle capabilities.
+  const glmFree = getRegisteredModel("openrouter", "z-ai/glm-5.3:free");
+  assert.deepEqual(mapThinkingEffortParams(glmFree, "HIGH"), {
+    reasoning: { effort: "high", exclude: true },
+  });
+  const lightningFree = getRegisteredModel(
+    "openrouter",
+    "nvidia/nemotron-3.5-lightning:free"
+  );
+  assert.deepEqual(mapThinkingEffortParams(lightningFree, "LOW"), {
+    reasoning: { enabled: false, exclude: true },
+  });
 });
 
 test("a mid-stream zombie message is normalized on load and import", async () => {
@@ -309,7 +333,8 @@ test("manual selection always overrides auto routing", () => {
   assert.equal(isRequestedMode("general"), true);
 });
 
-test("model eligibility metadata distinguishes catalogue from live key access", () => {
+test("model registry verifies zero-cost provenance and disables paid/backup models", async () => {
+  const { listRegisteredModels } = await import("../lib/ai/model-registry.ts");
   assert.deepEqual(Object.keys(AVAILABLE_MODELS).sort(), [
     "coding",
     "fast",
@@ -317,27 +342,26 @@ test("model eligibility metadata distinguishes catalogue from live key access", 
     "reasoning",
   ]);
   for (const model of Object.values(AVAILABLE_MODELS)) {
-    // Catalogue/endpoint facts:
-    assert.ok(["nvidia-hosted-free", "nvidia-hosted", "partner-only", "unknown"].includes(model.endpointStatus));
     assert.equal(model.lifecycleStatus, "current");
-    assert.ok(model.licenseNote.length > 10);
-    assert.ok(model.eligibilityNote.length > 20);
+    assert.equal(model.available, true);
+    assert.equal(model.pricing.verifiedFreeTier, true);
+    assert.equal(model.pricing.promptUsdPer1M, 0);
+    assert.equal(model.pricing.completionUsdPer1M, 0);
+    assert.equal(model.paidAddOnsDisabled, true);
+    assert.ok(model.pricing.source.length > 10);
     assert.equal(model.id.includes(" "), false);
-    // Live key-access facts must never be inferred from the catalogue:
-    assert.ok(["unverified", "live_success", "live_denied"].includes(model.accessStatus));
-    if (model.accessStatus === "live_success") {
-      assert.ok(model.lastLiveSuccessOn, `${model.id}: live_success needs a dated success`);
-    } else {
-      assert.equal(model.lastLiveSuccessOn, undefined, `${model.id}: no live success may be claimed without evidence`);
-    }
   }
-  // GLM is the only model with an aggressive Auto first-content budget
-  // (production evidence: ~112s first content). Others must not
-  // inherit an evidence-free deadline.
-  assert.equal(AVAILABLE_MODELS.coding.firstContentBudgetMs, 20_000);
-  assert.equal(AVAILABLE_MODELS.reasoning.firstContentBudgetMs, undefined);
-  assert.equal(AVAILABLE_MODELS.general.firstContentBudgetMs, undefined);
-  assert.equal(AVAILABLE_MODELS.fast.firstContentBudgetMs, undefined);
+
+  for (const orModel of listRegisteredModels("openrouter")) {
+    assert.equal(orModel.id.endsWith(":free"), true);
+    assert.notEqual(orModel.id, "openrouter/free");
+  }
+
+  for (const nvidiaModel of listRegisteredModels("nvidia")) {
+    assert.equal(nvidiaModel.available, false);
+    assert.equal(nvidiaModel.pricing.verifiedFreeTier, false);
+  }
+
   for (const [from, to] of Object.entries(AUTO_FALLBACK_CATEGORY)) {
     assert.notEqual(from, to);
     assert.ok(AVAILABLE_MODELS[to], `fallback target ${to} must exist`);
@@ -424,23 +448,18 @@ test("per-category env overrides apply to resolution and ignore invalid values",
   );
   const keys = [
     "KOPPUGPT_CODING_REASONING_EFFORT",
-    "KOPPUGPT_CODING_REASONING_BUDGET",
     "KOPPUGPT_CODING_MAX_TOKENS",
-    "KOPPUGPT_FAST_REASONING_BUDGET",
   ];
   const saved = Object.fromEntries(keys.map(k => [k, process.env[k]]));
   try {
     // Defaults are the allowlist values.
     assert.equal(resolveModel("coding").reasoningEffort, "high");
-    assert.equal(resolveModel("coding").reasoningBudget, undefined);
 
     process.env.KOPPUGPT_CODING_REASONING_EFFORT = "low";
     process.env.KOPPUGPT_CODING_MAX_TOKENS = "4096";
-    process.env.KOPPUGPT_FAST_REASONING_BUDGET = "256";
     assert.equal(resolveModel("coding").reasoningEffort, "low");
     assert.equal(resolveModel("coding").maxTokens, 4096);
-    assert.equal(resolveModel("fast").reasoningBudget, 256);
-    // Model IDs never change.
+    // Model IDs never change via reasoning/max_token overrides.
     assert.equal(resolveModel("coding").id, AVAILABLE_MODELS.coding.id);
     // Manual and Auto resolution both pick the override up.
     const manual = resolveRequestedMode("coding", [{ role: "user", content: "hi" }]);
@@ -463,26 +482,32 @@ test("per-category env overrides apply to resolution and ignore invalid values",
   }
 });
 
-test("benchmark candidates include challengers with documented params only", () => {
+test("benchmark candidates include verified zero-cost models with documented params only", () => {
   const ids = BENCHMARK_CANDIDATES.map(c => c.id);
   for (const expected of [
-    "moonshotai/kimi-k3.1-pro",
-    "z-ai/glm-5.3-flash",
-    "qwen/qwen4-35b-a3b",
-    "nvidia/nemotron-3.5-lightning-30b-a3b",
-    "poolside/laguna-xs-2.1",
-    "stepfun-ai/step-5-preview",
-    "nvidia/nemotron-3.5-super-vl-120b-a12b",
+    "gemini-helium",
+    "gemini-3.8-flash",
+    "gemini-3.5-flash-lite",
+    "openai/gpt-oss-120b",
+    "qwen/qwen3.8-27b",
+    "openai/gpt-oss-20b",
+    "z-ai/glm-5.3:free",
+    "nvidia/nemotron-3-ultra-550b-a55b:free",
+    "google/gemma-4-31b-it:free",
+    "nvidia/nemotron-3.5-lightning:free",
   ]) {
     assert.ok(ids.includes(expected), `missing candidate ${expected}`);
   }
-  const step5 = BENCHMARK_CANDIDATES.find(c => c.id === "stepfun-ai/step-5-preview");
-  assert.equal(step5.status, "challenger");
-  // NVIDIA's Step-5 reference documents no reasoning_effort parameter.
-  assert.equal(step5.params.reasoning_effort, undefined);
-  const laguna = BENCHMARK_CANDIDATES.find(c => c.id === "poolside/laguna-xs-2.1");
-  assert.equal(laguna.status, "challenger");
-  assert.equal(laguna.intendedCategory, "coding");
+  const glmFree = BENCHMARK_CANDIDATES.find(c => c.id === "z-ai/glm-5.3:free");
+  assert.equal(glmFree.status, "challenger");
+  assert.deepEqual(glmFree.params, {
+    reasoning: { effort: "high", exclude: true },
+  });
+  const gptOss120 = BENCHMARK_CANDIDATES.find(
+    c => c.id === "openai/gpt-oss-120b"
+  );
+  assert.equal(gptOss120.status, "production");
+  assert.equal(gptOss120.category, "coding");
 });
 
 test("system prompt keeps identity but has no name-triggered special rules", () => {
@@ -1329,3 +1354,497 @@ test("memory rate limiter preserves active buckets when expired entries exist", 
   assert.equal(limiter.check("active-key").success, true);
 });
 
+
+test("zero-cost guard fails closed on every unsafe, paid, unverified, or disabled request", async () => {
+  const { authorizeZeroCostRequest } = await import(
+    "../lib/ai/zero-cost-guard.ts"
+  );
+  const { getRegisteredModel } = await import("../lib/ai/model-registry.ts");
+  const { QuotaManager } = await import("../lib/ai/quota-manager.ts");
+
+  const helium = getRegisteredModel("gemini", "gemini-helium");
+  const paidNeon = getRegisteredModel("gemini", "gemini-4-neon");
+  const gptOss120 = getRegisteredModel("groq", "openai/gpt-oss-120b");
+  const glmFree = getRegisteredModel("openrouter", "z-ai/glm-5.3:free");
+  const nvidiaBackup = getRegisteredModel("nvidia", "moonshotai/kimi-k3.1-pro");
+
+  const envKeys = [
+    "SHANKARGPT_ZERO_COST_MODE",
+    "ENABLE_GEMINI",
+    "ENABLE_NVIDIA_BACKUP",
+    "GROQ_ACCOUNT_TIER",
+  ];
+  const savedEnv = Object.fromEntries(envKeys.map(k => [k, process.env[k]]));
+
+  try {
+    const qm = new QuotaManager({ useRedis: false });
+
+    // 1. Valid verified zero-cost request succeeds (and reserves a slot).
+    const ok = await authorizeZeroCostRequest({
+      provider: "gemini",
+      model: helium,
+      requestedMaxTokens: 2048,
+      quotaManager: qm,
+      hasApiKeyOverride: true,
+    });
+    assert.equal(ok.allowed, true);
+    qm.release("gemini");
+
+    // 2. Global zero-cost mode off -> fail closed.
+    process.env.SHANKARGPT_ZERO_COST_MODE = "false";
+    const noZeroMode = await authorizeZeroCostRequest({
+      provider: "gemini",
+      model: helium,
+      requestedMaxTokens: 2048,
+      quotaManager: qm,
+      hasApiKeyOverride: true,
+    });
+    assert.equal(noZeroMode.allowed, false);
+    assert.equal(noZeroMode.code, "ZERO_COST_MODE_REQUIRED");
+    delete process.env.SHANKARGPT_ZERO_COST_MODE;
+
+    // 3. Disabled provider -> blocked.
+    process.env.ENABLE_GEMINI = "false";
+    const disabledProvider = await authorizeZeroCostRequest({
+      provider: "gemini",
+      model: helium,
+      requestedMaxTokens: 2048,
+      quotaManager: qm,
+      hasApiKeyOverride: true,
+    });
+    assert.equal(disabledProvider.allowed, false);
+    assert.equal(disabledProvider.code, "PROVIDER_DISABLED");
+    delete process.env.ENABLE_GEMINI;
+
+    // 4. NVIDIA backup disabled by default.
+    const nvidiaDefault = await authorizeZeroCostRequest({
+      provider: "nvidia",
+      model: nvidiaBackup,
+      requestedMaxTokens: 2048,
+      quotaManager: qm,
+      hasApiKeyOverride: true,
+    });
+    assert.equal(nvidiaDefault.allowed, false);
+    assert.equal(nvidiaDefault.code, "PROVIDER_DISABLED");
+
+    // Even if ENABLE_NVIDIA_BACKUP=true, unverified ₹0 pricing fails closed.
+    process.env.ENABLE_NVIDIA_BACKUP = "true";
+    const nvidiaForced = await authorizeZeroCostRequest({
+      provider: "nvidia",
+      model: {
+        ...nvidiaBackup,
+        available: true,
+      },
+      requestedMaxTokens: 2048,
+      quotaManager: qm,
+      hasApiKeyOverride: true,
+    });
+    assert.equal(nvidiaForced.allowed, false);
+    assert.equal(nvidiaForced.code, "MODEL_UNAVAILABLE");
+    delete process.env.ENABLE_NVIDIA_BACKUP;
+
+    // 5. Missing API key -> blocked.
+    const missingKey = await authorizeZeroCostRequest({
+      provider: "gemini",
+      model: helium,
+      requestedMaxTokens: 2048,
+      quotaManager: qm,
+      hasApiKeyOverride: false,
+    });
+    assert.equal(missingKey.allowed, false);
+    assert.equal(missingKey.code, "MISSING_API_KEY");
+
+    // 6. Paid model (gemini-4-neon) or unlisted model -> blocked.
+    const paidBlocked = await authorizeZeroCostRequest({
+      provider: "gemini",
+      model: paidNeon,
+      requestedMaxTokens: 2048,
+      quotaManager: qm,
+      hasApiKeyOverride: true,
+    });
+    assert.equal(paidBlocked.allowed, false);
+    assert.equal(paidBlocked.code, "MODEL_UNAVAILABLE");
+
+    const unknownModelBlocked = await authorizeZeroCostRequest({
+      provider: "gemini",
+      model: { ...helium, id: "gemini-unlisted-paid" },
+      requestedMaxTokens: 2048,
+      quotaManager: qm,
+      hasApiKeyOverride: true,
+    });
+    assert.equal(unknownModelBlocked.allowed, false);
+    assert.equal(unknownModelBlocked.code, "MODEL_NOT_ALLOWLISTED");
+
+    // 7. Unknown/non-zero pricing rejected even if mutated in memory.
+    const tamperedPrice = {
+      ...helium,
+      pricing: { ...helium.pricing, promptUsdPer1M: null },
+    };
+    const unknownPrice = await authorizeZeroCostRequest({
+      provider: "gemini",
+      model: tamperedPrice,
+      requestedMaxTokens: 2048,
+      quotaManager: qm,
+      hasApiKeyOverride: true,
+    });
+    assert.equal(unknownPrice.allowed, false);
+    assert.equal(unknownPrice.code, "NONZERO_OR_UNKNOWN_PRICING");
+
+    // 8. Paid add-ons (search grounding / plugins / fallback) blocked.
+    const paidAddon = await authorizeZeroCostRequest({
+      provider: "gemini",
+      model: helium,
+      requestedMaxTokens: 2048,
+      addOns: { googleMapsGrounding: true },
+      quotaManager: qm,
+      hasApiKeyOverride: true,
+    });
+    assert.equal(paidAddon.allowed, false);
+    assert.equal(paidAddon.code, "PAID_ADDON_BLOCKED");
+
+    // 9. Output ceiling exceeded -> blocked.
+    const tooManyTokens = await authorizeZeroCostRequest({
+      provider: "openrouter",
+      model: glmFree,
+      requestedMaxTokens: 999_999,
+      quotaManager: qm,
+      hasApiKeyOverride: true,
+    });
+    assert.equal(tooManyTokens.allowed, false);
+    assert.equal(tooManyTokens.code, "TOKEN_LIMIT_EXCEEDED");
+
+    // 10. Non-free account tier fails closed.
+    process.env.GROQ_ACCOUNT_TIER = "developer";
+    const paidTier = await authorizeZeroCostRequest({
+      provider: "groq",
+      model: gptOss120,
+      requestedMaxTokens: 2048,
+      quotaManager: qm,
+      hasApiKeyOverride: true,
+    });
+    assert.equal(paidTier.allowed, false);
+    assert.equal(paidTier.code, "ACCOUNT_TIER_NOT_FREE");
+    delete process.env.GROQ_ACCOUNT_TIER;
+  } finally {
+    for (const k of envKeys) {
+      if (savedEnv[k] === undefined) delete process.env[k];
+      else process.env[k] = savedEnv[k];
+    }
+  }
+});
+
+test("quota manager tracks concurrency, RPM, exhaustion cooldowns, and slot release", async () => {
+  const { QuotaManager } = await import("../lib/ai/quota-manager.ts");
+  const qm = new QuotaManager({ useRedis: false });
+  const limits = { rpm: 2, rpd: 5, maxConcurrent: 1 };
+
+  const r1 = await qm.acquire("groq", limits);
+  assert.equal(r1.allowed, true);
+  // Second concurrent call blocked until release.
+  const rConcurrent = await qm.acquire("groq", limits);
+  assert.equal(rConcurrent.allowed, false);
+  qm.release("groq");
+
+  const r2 = await qm.acquire("groq", limits);
+  assert.equal(r2.allowed, true);
+  qm.release("groq");
+
+  // Third call in same minute blocked by conservative RPM=2 limit.
+  const rRpm = await qm.acquire("groq", limits);
+  assert.equal(rRpm.allowed, false);
+
+  await qm.markExhausted("gemini", 30);
+  const rExhausted = await qm.acquire("gemini", limits);
+  assert.equal(rExhausted.allowed, false);
+  assert.ok((rExhausted.retryAfterSeconds ?? 0) >= 1);
+});
+
+test("resolveSafeProviderBaseUrl blocks SSRF and allows official HTTPS or local test endpoints", async () => {
+  const { resolveSafeProviderBaseUrl, DEFAULT_PROVIDER_BASE_URLS } =
+    await import("../lib/ai/config.ts");
+
+  assert.equal(
+    resolveSafeProviderBaseUrl("gemini", "http://169.254.169.254/latest"),
+    DEFAULT_PROVIDER_BASE_URLS.gemini
+  );
+  assert.equal(
+    resolveSafeProviderBaseUrl("groq", "http://evil.example/v1"),
+    DEFAULT_PROVIDER_BASE_URLS.groq
+  );
+  assert.equal(
+    resolveSafeProviderBaseUrl("openrouter", "http://127.0.0.1:4100/v1/"),
+    "http://127.0.0.1:4100/v1"
+  );
+  assert.equal(
+    resolveSafeProviderBaseUrl("gemini", "https://generativelanguage.googleapis.com/v1beta/openai"),
+    "https://generativelanguage.googleapis.com/v1beta/openai"
+  );
+});
+
+test("provider adapters construct safe zero-cost payloads and reject invalid configs", async () => {
+  const { getProviderAdapter, getProviderReadinessSummary } = await import(
+    "../lib/ai/provider-registry.ts"
+  );
+  const { getRegisteredModel } = await import("../lib/ai/model-registry.ts");
+
+  const savedKeys = {
+    GEMINI_API_KEY: process.env.GEMINI_API_KEY,
+    GROQ_API_KEY: process.env.GROQ_API_KEY,
+    OPENROUTER_API_KEY: process.env.OPENROUTER_API_KEY,
+    NVIDIA_API_KEY: process.env.NVIDIA_API_KEY,
+    ENABLE_NVIDIA_BACKUP: process.env.ENABLE_NVIDIA_BACKUP,
+  };
+  const originalFetch = globalThis.fetch;
+  const captured = [];
+
+  try {
+    process.env.GEMINI_API_KEY = "test-gemini-key";
+    process.env.GROQ_API_KEY = "test-groq-key";
+    process.env.OPENROUTER_API_KEY = "test-openrouter-key";
+    delete process.env.ENABLE_NVIDIA_BACKUP;
+
+    const readiness = getProviderReadinessSummary();
+    assert.equal(readiness.gemini.ready, true);
+    assert.equal(readiness.groq.ready, true);
+    assert.equal(readiness.openrouter.ready, true);
+    assert.equal(readiness.nvidia.enabled, false);
+    assert.equal(readiness.nvidia.ready, false);
+
+    // Ensure readiness never leaks keys.
+    assert.equal(JSON.stringify(readiness).includes("test-"), false);
+
+    globalThis.fetch = async (url, init) => {
+      captured.push({ url, body: JSON.parse(init.body) });
+      return new Response("data: [DONE]\n\n", {
+        status: 200,
+        headers: { "content-type": "text/event-stream" },
+      });
+    };
+
+    const controller = new AbortController();
+    await getProviderAdapter("gemini").sendChatStream({
+      model: getRegisteredModel("gemini", "gemini-helium"),
+      messages: [{ role: "user", content: "hi" }],
+      thinkingEffort: "MAXIMUM",
+      maxTokens: 2048,
+      signal: controller.signal,
+    });
+    assert.equal(captured[0].body.reasoning_effort, "xhigh");
+    assert.equal(captured[0].body.tools, undefined);
+
+    await getProviderAdapter("groq").sendChatStream({
+      model: getRegisteredModel("groq", "openai/gpt-oss-120b"),
+      messages: [{ role: "user", content: "hi" }],
+      thinkingEffort: "HIGH",
+      maxTokens: 2048,
+      signal: controller.signal,
+    });
+    assert.equal(captured[1].body.reasoning_effort, "high");
+    assert.equal(captured[1].body.include_reasoning, false);
+    assert.equal(captured[1].body.max_completion_tokens, 2048);
+
+    await getProviderAdapter("openrouter").sendChatStream({
+      model: getRegisteredModel("openrouter", "z-ai/glm-5.3:free"),
+      messages: [{ role: "user", content: "hi" }],
+      thinkingEffort: "HIGH",
+      maxTokens: 2048,
+      signal: controller.signal,
+    });
+    assert.deepEqual(captured[2].body.provider, { allow_fallbacks: false });
+    assert.deepEqual(captured[2].body.reasoning, {
+      effort: "high",
+      exclude: true,
+    });
+
+    // OpenRouter adapter refuses dynamic or non-:free model IDs directly.
+    await assert.rejects(() =>
+      getProviderAdapter("openrouter").sendChatStream({
+        model: {
+          ...getRegisteredModel("openrouter", "z-ai/glm-5.3:free"),
+          id: "openrouter/free",
+        },
+        messages: [{ role: "user", content: "hi" }],
+        thinkingEffort: "LOW",
+        maxTokens: 512,
+        signal: controller.signal,
+      })
+    );
+
+    // NVIDIA backup refuses when disabled by default.
+    await assert.rejects(() =>
+      getProviderAdapter("nvidia").sendChatStream({
+        model: getRegisteredModel("nvidia", "moonshotai/kimi-k3.1-pro"),
+        messages: [{ role: "user", content: "hi" }],
+        thinkingEffort: "HIGH",
+        maxTokens: 512,
+        signal: controller.signal,
+      })
+    );
+  } finally {
+    globalThis.fetch = originalFetch;
+    for (const [k, v] of Object.entries(savedKeys)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+  }
+});
+
+test("auth-block cooldowns stay distinct from quota exhaustion across subsequent calls", async () => {
+  const { authorizeZeroCostRequest } = await import(
+    "../lib/ai/zero-cost-guard.ts"
+  );
+  const { getRegisteredModel } = await import("../lib/ai/model-registry.ts");
+  const { QuotaManager } = await import("../lib/ai/quota-manager.ts");
+
+  const helium = getRegisteredModel("gemini", "gemini-helium");
+  const qm = new QuotaManager({ useRedis: false });
+
+  await qm.markAuthBlocked("gemini", 120);
+  const authDenied = await authorizeZeroCostRequest({
+    provider: "gemini",
+    model: helium,
+    requestedMaxTokens: 2048,
+    quotaManager: qm,
+    hasApiKeyOverride: true,
+  });
+  assert.equal(authDenied.allowed, false);
+  assert.equal(authDenied.code, "PROVIDER_AUTH_UNAVAILABLE");
+
+  await qm.markExhausted("groq", 60);
+  const quotaDenied = await authorizeZeroCostRequest({
+    provider: "groq",
+    model: getRegisteredModel("groq", "openai/gpt-oss-120b"),
+    requestedMaxTokens: 2048,
+    quotaManager: qm,
+    hasApiKeyOverride: true,
+  });
+  assert.equal(quotaDenied.allowed, false);
+  assert.equal(quotaDenied.code, "QUOTA_EXHAUSTED");
+});
+
+test("Redis quota manager enforces auth blocks, cooldowns, RPM, RPD, TPM, and TPD", async () => {
+  const { QuotaManager } = await import("../lib/ai/quota-manager.ts");
+
+  function createMockRedis(withLua = true) {
+    const store = new Map();
+    const client = {
+      async get(k) {
+        return store.has(k) ? store.get(k) : null;
+      },
+      async set(k, v) {
+        store.set(k, String(v));
+        return "OK";
+      },
+      async expire() {
+        return 1;
+      },
+      async incr(k) {
+        const next = (Number(store.get(k) ?? "0") || 0) + 1;
+        store.set(k, String(next));
+        return next;
+      },
+      async decr(k) {
+        const next = (Number(store.get(k) ?? "0") || 0) - 1;
+        store.set(k, String(next));
+        return next;
+      },
+      async incrby(k, amt) {
+        const next = (Number(store.get(k) ?? "0") || 0) + amt;
+        store.set(k, String(next));
+        return next;
+      },
+    };
+    if (withLua) {
+      client.eval = async (_script, keys, args) => {
+        const [authKey, exhaustKey, tpmKey, tpdKey, rpmKey, rpdKey] = keys;
+        const [nowMs, rpmLim, rpdLim, tpmLim, tpdLim] = args.map(Number);
+        const authUntil = Number(store.get(authKey) ?? "0") || 0;
+        if (authUntil > nowMs) return ["DENY_AUTH", String(authUntil)];
+        const exUntil = Number(store.get(exhaustKey) ?? "0") || 0;
+        if (exUntil > nowMs) return ["DENY_EXHAUSTED", String(exUntil)];
+        if (tpmLim > 0 && (Number(store.get(tpmKey) ?? "0") || 0) >= tpmLim) {
+          return ["DENY_TPM", store.get(tpmKey)];
+        }
+        if (tpdLim > 0 && (Number(store.get(tpdKey) ?? "0") || 0) >= tpdLim) {
+          return ["DENY_TPD", store.get(tpdKey)];
+        }
+        if ((Number(store.get(rpmKey) ?? "0") || 0) >= rpmLim) {
+          return ["DENY_RPM", store.get(rpmKey)];
+        }
+        if ((Number(store.get(rpdKey) ?? "0") || 0) >= rpdLim) {
+          return ["DENY_RPD", store.get(rpdKey)];
+        }
+        const newRpm = await client.incr(rpmKey);
+        const newRpd = await client.incr(rpdKey);
+        return ["OK", String(newRpm), String(newRpd)];
+      };
+    }
+    return client;
+  }
+
+  for (const withLua of [true, false]) {
+    // Test TPM limit enforcement in Redis mode.
+    const redisTpm = createMockRedis(withLua);
+    const qmTpm = new QuotaManager({ useRedis: true, redisClient: redisTpm });
+    const tpmLimits = { rpm: 10, rpd: 50, tpm: 500, tpd: 5000, maxConcurrent: 4 };
+
+    const a1 = await qmTpm.acquire("groq", tpmLimits);
+    assert.equal(a1.allowed, true);
+    assert.equal(a1.backend, "upstash");
+    qmTpm.release("groq");
+    await qmTpm.recordUsage("groq", { promptTokens: 300, completionTokens: 250 });
+
+    const blockedTpm = await qmTpm.acquire("groq", tpmLimits);
+    assert.equal(blockedTpm.allowed, false);
+    assert.equal(blockedTpm.backend, "upstash");
+    assert.equal(blockedTpm.reason, "provider_tpm_limit");
+
+    // Test TPD limit enforcement in Redis mode (using another provider).
+    const tpdLimits = { rpm: 10, rpd: 50, tpm: 10_000, tpd: 400, maxConcurrent: 4 };
+    await qmTpm.recordUsage("gemini", { promptTokens: 250, completionTokens: 200 });
+    const blockedTpd = await qmTpm.acquire("gemini", tpdLimits);
+    assert.equal(blockedTpd.allowed, false);
+    assert.equal(blockedTpd.reason, "provider_tpd_limit");
+
+    // Test auth cooldown vs exhausted cooldown in Redis mode.
+    await qmTpm.markAuthBlocked("openrouter", 60);
+    const authRes = await qmTpm.acquire("openrouter", tpdLimits);
+    assert.equal(authRes.allowed, false);
+    assert.equal(authRes.reason, "provider_auth_blocked");
+  }
+});
+
+test("benchmark payload builder uses max_completion_tokens for Groq and respects provider schemas", async () => {
+  const { buildBenchmarkRequestBody } = await import(
+    "../scripts/benchmark-models.mjs"
+  );
+  const { BENCHMARK_CANDIDATES } = await import("../lib/ai/models.ts");
+
+  const groqCandidate = BENCHMARK_CANDIDATES.find(c => c.provider === "groq");
+  const geminiCandidate = BENCHMARK_CANDIDATES.find(
+    c => c.provider === "gemini"
+  );
+  const openrouterCandidate = BENCHMARK_CANDIDATES.find(
+    c => c.provider === "openrouter"
+  );
+
+  const groqBody = buildBenchmarkRequestBody(groqCandidate, [
+    { role: "user", content: "hi" },
+  ]);
+  assert.equal(typeof groqBody.max_completion_tokens, "number");
+  assert.equal(groqBody.max_tokens, undefined);
+  assert.equal(groqBody.include_reasoning, false);
+
+  const geminiBody = buildBenchmarkRequestBody(geminiCandidate, [
+    { role: "user", content: "hi" },
+  ]);
+  assert.equal(typeof geminiBody.max_tokens, "number");
+  assert.equal(geminiBody.temperature, undefined);
+  assert.equal(geminiBody.tools, undefined);
+
+  const openrouterBody = buildBenchmarkRequestBody(openrouterCandidate, [
+    { role: "user", content: "hi" },
+  ]);
+  assert.deepEqual(openrouterBody.provider, { allow_fallbacks: false });
+  assert.equal(openrouterBody.reasoning?.exclude, true);
+});
