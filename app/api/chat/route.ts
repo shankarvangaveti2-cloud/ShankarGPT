@@ -23,6 +23,10 @@ import {
   MAX_REQUEST_BODY_BYTES,
 } from "@/lib/security/validation";
 import { checkRateLimit, getClientIp } from "@/lib/security/rate-limit";
+import {
+  firstEnumFromEnv,
+  firstPositiveIntFromEnv,
+} from "@/lib/security/env";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -63,23 +67,35 @@ function logChatTiming(fields: Record<string, unknown>) {
 //   never extends it.
 // All three can be overridden per-deployment (and in tests) via
 // environment; invalid/non-positive values fall back to defaults.
-function timeoutFromEnv(name: string, fallback: number): number {
-  const parsed = Number(process.env[name]);
-  return Number.isFinite(parsed) && parsed > 0
-    ? Math.floor(parsed)
-    : fallback;
+// Precedence for every migrated setting: SHANKARGPT_* first, then the
+// legacy KOPPUGPT_* name, then the default. An empty/invalid primary
+// value never shadows a valid legacy value (see lib/security/env).
+function timeoutFromEnv(
+  names: readonly string[],
+  fallback: number
+): number {
+  return firstPositiveIntFromEnv(names) ?? fallback;
 }
 
 const UPSTREAM_HEADERS_TIMEOUT_MS = timeoutFromEnv(
-  "KOPPUGPT_UPSTREAM_HEADERS_TIMEOUT_MS",
+  [
+    "SHANKARGPT_UPSTREAM_HEADERS_TIMEOUT_MS",
+    "KOPPUGPT_UPSTREAM_HEADERS_TIMEOUT_MS",
+  ],
   180_000
 );
 const UPSTREAM_IDLE_TIMEOUT_MS = timeoutFromEnv(
-  "KOPPUGPT_UPSTREAM_IDLE_TIMEOUT_MS",
+  [
+    "SHANKARGPT_UPSTREAM_IDLE_TIMEOUT_MS",
+    "KOPPUGPT_UPSTREAM_IDLE_TIMEOUT_MS",
+  ],
   120_000
 );
 const UPSTREAM_OVERALL_TIMEOUT_MS = timeoutFromEnv(
-  "KOPPUGPT_UPSTREAM_OVERALL_TIMEOUT_MS",
+  [
+    "SHANKARGPT_UPSTREAM_OVERALL_TIMEOUT_MS",
+    "KOPPUGPT_UPSTREAM_OVERALL_TIMEOUT_MS",
+  ],
   300_000
 );
 
@@ -89,12 +105,10 @@ const UPSTREAM_OVERALL_TIMEOUT_MS = timeoutFromEnv(
 // ~112s). Unset/invalid = per-model budgets only. Manual mode never
 // uses a first-content budget: an explicit model choice keeps the
 // generous phased timeouts above.
-const AUTO_FIRST_CONTENT_TIMEOUT_MS = (() => {
-  const parsed = Number(process.env.KOPPUGPT_AUTO_FIRST_CONTENT_TIMEOUT_MS);
-  return Number.isFinite(parsed) && parsed > 0
-    ? Math.floor(parsed)
-    : undefined;
-})();
+const AUTO_FIRST_CONTENT_TIMEOUT_MS = firstPositiveIntFromEnv([
+  "SHANKARGPT_AUTO_FIRST_CONTENT_TIMEOUT_MS",
+  "KOPPUGPT_AUTO_FIRST_CONTENT_TIMEOUT_MS",
+]);
 
 // Early-streaming policy. The default path buffers upstream bytes until
 // the first VISIBLE content so Auto's single pre-content fallback can
@@ -105,13 +119,12 @@ const AUTO_FIRST_CONTENT_TIMEOUT_MS = (() => {
 // arrive and chunks forwarded immediately. Operators may also opt in to
 // early streaming for Auto ("all") - which sacrifices the pre-content
 // fallback - or restore the original behaviour everywhere ("off").
-//   KOPPUGPT_EARLY_STREAM=off|manual|all   (default: manual)
-const EARLY_STREAM = (() => {
-  const value = (process.env.KOPPUGPT_EARLY_STREAM ?? "manual")
-    .trim()
-    .toLowerCase();
-  return value === "all" || value === "off" ? value : "manual";
-})();
+//   SHANKARGPT_EARLY_STREAM / KOPPUGPT_EARLY_STREAM=off|manual|all (default: manual)
+const EARLY_STREAM =
+  firstEnumFromEnv(
+    ["SHANKARGPT_EARLY_STREAM", "KOPPUGPT_EARLY_STREAM"],
+    ["all", "off", "manual"]
+  ) ?? "manual";
 
 // Hard cap on bytes buffered while waiting for first visible content.
 // Reasoning-only streams can be long; 512KB bounds pre-content memory

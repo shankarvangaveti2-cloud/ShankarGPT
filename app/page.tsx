@@ -26,6 +26,10 @@ import {
 } from "@/lib/storage";
 import type { FolderView } from "@/lib/storage";
 import {
+  isExternalMarkdownHref,
+  resolveSafeMarkdownHref,
+} from "@/lib/security/markdown-url";
+import {
   generateConversationTitle,
   MAX_CONVERSATION_TITLE_LENGTH,
   limitConversationTitle,
@@ -197,15 +201,19 @@ const MARKDOWN_COMPONENTS: Components = {
     <CodeBlock onCopyText={copyTextToClipboard}>{children}</CodeBlock>
   ),
   a: ({ href, children, ...props }) => {
-    const isExternal =
-      typeof href === "string" && /^https?:\/\//i.test(href);
+    // Default-deny allowlist (lib/security/markdown-url): unsafe schemes,
+    // protocol-relative and backslash URLs render without an href.
+    // Incoming props are spread FIRST so they can never override the
+    // validated href/target/rel attributes set explicitly below.
+    const safeHref = resolveSafeMarkdownHref(href);
+    const isExternal = safeHref !== undefined && isExternalMarkdownHref(safeHref);
     return (
       <a
-        href={href}
+        {...props}
+        href={safeHref}
         {...(isExternal
           ? { target: "_blank", rel: "noopener noreferrer" }
           : {})}
-        {...props}
       >
         {children}
       </a>
@@ -1546,9 +1554,9 @@ export default function Home() {
         signal: controller.signal
       });
 
-      // The server resolves the selected category to an actual NVIDIA
-      // model ID from its own allowlist and reports it here; the client
-      // never supplies a model ID. Read this before the ok check so
+      // The server resolves the selected mode to an allowlisted
+      // free-tier model and reports attribution headers; the client
+      // never supplies a raw model ID. Read this before the ok check so
       // failed responses are attributed to the attempted model as well.
       const headerModelId =
         response.headers.get("x-shankargpt-model-id")?.trim() || undefined;

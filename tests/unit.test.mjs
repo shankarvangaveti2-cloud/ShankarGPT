@@ -14,7 +14,9 @@ const {
   selectPersonalSections,
   selectPersonalContext,
   calculateShankarAge,
+  renderPersonalContext,
   SHANKAR_DOB_ISO,
+  SHANKAR_TIME_ZONE,
   PERSONAL_SECTION_ORDER,
 } = await import("../lib/ai/personal-context.ts");
 const { chatRequestSchema, MAX_TOTAL_INPUT_CHARS } = await import(
@@ -1982,8 +1984,9 @@ test("chatRequestSchema rejects client-supplied system-role injection attempts",
 
 test("creator profile: birthday, DOB formats, and dynamic age calculation", () => {
   assert.equal(SHANKAR_DOB_ISO, "2008-12-15");
-  assert.equal(calculateShankarAge(new Date("2026-12-14T23:59:59Z")), 17);
-  assert.equal(calculateShankarAge(new Date("2026-12-15T00:00:00Z")), 18);
+  // Dec 14 18:29:59Z = Dec 14 23:59:59 IST -> 17; Dec 14 18:30:00Z = Dec 15 00:00:00 IST -> 18.
+  assert.equal(calculateShankarAge(new Date("2026-12-14T18:29:59Z")), 17);
+  assert.equal(calculateShankarAge(new Date("2026-12-14T18:30:00Z")), 18);
   assert.equal(calculateShankarAge(new Date("2027-06-01T12:00:00Z")), 18);
 
   const dobOnly = selectPersonalContext(
@@ -2474,6 +2477,20 @@ test("supabase middleware refreshes cookies via getUser(), protects private rout
       allowed.response.cookies.get("sb-access-token")?.value,
       "refreshed-token"
     );
+
+    // Public "/" without sb- cookies skips auth.getUser() round-trip.
+    const noCookieHome = await refreshSessionWithAdapter({
+      pathname: "/",
+      getRequestCookies: () => [],
+      setRequestCookie: () => undefined,
+      createNextResponse: () => ({ kind: "next", status: 200 }),
+      setResponseCookie: () => undefined,
+      createJsonResponse: (body, status) => ({ kind: "json", status, body }),
+      createClient: () => {
+        throw new Error("should not call createClient when guest has no sb- cookies");
+      },
+    });
+    assert.equal(noCookieHome.status, 200);
   } finally {
     if (prevUrl === undefined) delete process.env.NEXT_PUBLIC_SUPABASE_URL;
     else process.env.NEXT_PUBLIC_SUPABASE_URL = prevUrl;
@@ -2481,5 +2498,394 @@ test("supabase middleware refreshes cookies via getUser(), protects private rout
     else process.env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY = prevKey;
   }
 });
+
+test("personal context does not leak on arbitrary capitalized third-party names or bare 'from'", () => {
+  for (const query of [
+    "Tell me about Virat Kohli. What are his strengths?",
+    "Who is Narendra Modi? Where is he from?",
+    "How does he get from London to Paris?",
+  ]) {
+    assert.equal(
+      selectPersonalSections([{ role: "user", content: query }]),
+      null,
+      `expected null for unrelated query: ${query}`
+    );
+  }
+});
+
+test("personal context isolation: lowercase, ALL-CAPS and declarative third-party subjects do not leak", () => {
+  const unrelated = [
+    // Case variants of intro-phrased third-party questions.
+    "tell me about virat kohli, what are his strengths?",
+    "who is narendra modi? what are his strengths?",
+    "WHO IS VIRAT KOHLI? WHAT ARE HIS STRENGTHS?",
+    "ABOUT Virat Kohli, what are his strengths?",
+    // Declarative introductions (capitalised and ALL-CAPS).
+    "Virat Kohli is a cricketer. What are his strengths?",
+    "VIRAT KOHLI IS A CRICKETER. WHAT ARE HIS STRENGTHS?",
+    // Comma-topic introduction.
+    "Virat Kohli, what are his strengths?",
+    // Other intro forms.
+    "Who is Virat Kohli?",
+    "Tell me about Rahul Sharma",
+    "Biography of Virat Kohli",
+    "Profile of Narendra Modi",
+    "Where is Virat Kohli from?",
+    "Describe Virat Kohli's personality",
+  ];
+  for (const query of unrelated) {
+    assert.equal(
+      selectPersonalSections([{ role: "user", content: query }]),
+      null,
+      `expected null for unrelated query: ${query}`
+    );
+  }
+
+  // Multi-turn topic switches resolve the NEAREST subject: once a prior
+  // turn establishes an unrelated person, a later pronoun follow-up must
+  // not scan past it to an older Shankar anchor.
+  const switches = [
+    [
+      { role: "user", content: "Tell me about Shankar" },
+      { role: "user", content: "Who is Virat Kohli?" },
+      { role: "user", content: "What are his strengths?" },
+    ],
+    [
+      { role: "user", content: "Tell me about Shankar" },
+      { role: "user", content: "Tell me about Virat Kohli the cricketer" },
+      { role: "user", content: "What are his strengths?" },
+    ],
+    [
+      { role: "user", content: "Tell me about Shankar" },
+      { role: "user", content: "Virat Kohli is a cricketer." },
+      { role: "user", content: "What are his strengths?" },
+    ],
+  ];
+  for (const messages of switches) {
+    assert.equal(
+      selectPersonalSections(messages),
+      null,
+      `expected null after topic switch: ${JSON.stringify(messages.map(m => m.content))}`
+    );
+  }
+});
+
+test("personal context isolation: genuine creator and NextByte questions still attach context", () => {
+  const genuine = [
+    ["Tell me about NextByte", "project-nextbyte"],
+    ["Who is NextByte?", "project-nextbyte"],
+    ["What is NextByte?", "project-nextbyte"],
+    ["Is he from Andhra Pradesh?", "identity"],
+    ["Is the creator from Andhra Pradesh?", "identity"],
+    ["Where does the creator come from?", "identity"],
+    ["Where is he from?", "identity"],
+    ["who is shankar?", "identity"],
+    ["tell me about shankar", "identity"],
+    ["How is Shankar like Tony Stark?", "character"],
+    ["Shankar is a student. What are his strengths?", "strengths"],
+    ["December is his birthday month. When is his birthday?", "birthday"],
+  ];
+  for (const [query, section] of genuine) {
+    const selected = selectPersonalSections([{ role: "user", content: query }]);
+    assert.ok(selected, `expected sections for genuine query: ${query}`);
+    assert.ok(
+      selected.includes(section),
+      `expected "${section}" for "${query}", got ${selected.join(",")}`
+    );
+  }
+
+  // A legitimate multi-turn Shankar conversation still anchors follow-ups.
+  const anchored = selectPersonalSections([
+    { role: "user", content: "Tell me about Shankar" },
+    { role: "user", content: "Where is he from?" },
+  ]);
+  assert.ok(anchored?.includes("identity"));
+});
+
+test("calculateShankarAge: invalid date/timezone inputs never throw and fall back safely", () => {
+  assert.equal(SHANKAR_TIME_ZONE, "Asia/Kolkata");
+  const boundaryIst = new Date("2026-12-14T18:30:00Z"); // Dec 15 00:00 IST
+
+  assert.doesNotThrow(() => calculateShankarAge(new Date("not-a-date")));
+  const invalidDateAge = calculateShankarAge(new Date("not-a-date"));
+  assert.ok(
+    Number.isFinite(invalidDateAge) && invalidDateAge >= 0,
+    `invalid date should fall back to a finite age, got ${invalidDateAge}`
+  );
+
+  // Invalid/blank timezone falls back to Asia/Kolkata instead of throwing.
+  assert.equal(
+    calculateShankarAge(boundaryIst, "Bogus/Zone"),
+    calculateShankarAge(boundaryIst)
+  );
+  assert.equal(calculateShankarAge(boundaryIst, ""), calculateShankarAge(boundaryIst));
+  assert.equal(
+    calculateShankarAge(boundaryIst, "   "),
+    calculateShankarAge(boundaryIst)
+  );
+
+  // IST midnight boundary vs explicit UTC.
+  assert.equal(calculateShankarAge(new Date("2026-12-14T18:29:59Z")), 17);
+  assert.equal(calculateShankarAge(boundaryIst), 18);
+  assert.equal(
+    calculateShankarAge(new Date("2026-12-14T23:59:59Z"), "UTC"),
+    17
+  );
+  assert.equal(calculateShankarAge(new Date("2026-12-14T23:59:59Z")), 18);
+
+  // Rendered "as of" date uses the same IST semantics as the age.
+  const rendered = renderPersonalContext(["birthday"], {
+    includeDynamicAge: true,
+    referenceDate: boundaryIst,
+  });
+  assert.ok(rendered.includes("as of 2026-12-15"));
+  assert.ok(rendered.includes("18 years old"));
+  assert.equal(rendered.includes("as of 2026-12-14"), false);
+
+  assert.doesNotThrow(() =>
+    renderPersonalContext(["birthday"], {
+      includeDynamicAge: true,
+      referenceDate: new Date("not-a-date"),
+    })
+  );
+});
+
+test("markdown URL allowlist blocks unsafe schemes, protocol-relative and backslash URLs", async () => {
+  const { resolveSafeMarkdownHref, isExternalMarkdownHref } = await import(
+    "../lib/security/markdown-url.ts"
+  );
+
+  const unsafe = [
+    "javascript:alert(1)",
+    "JaVaScRiPt:alert(1)",
+    " javascript:alert(1)",
+    "java\tscript:alert(1)",
+    "data:text/html;base64,PHNjcmlwdD5hbGVydCgxKTwvc2NyaXB0Pg==",
+    "data:image/svg+xml,<svg onload=alert(1)>",
+    "vbscript:msgbox(1)",
+    "file:///etc/passwd",
+    "blob:https://example.com/123",
+    "tel:+919999999999",
+    "//evil.example/phish",
+    "///evil.example/phish",
+    "/\\evil.example/phish",
+    "\\\\evil.example\\phish",
+    "https:\\\\evil.example",
+    "https://",
+    "http:example.com",
+    "https:///path",
+    "https://example.com/a b",
+    "",
+    "   ",
+    undefined,
+    null,
+    42,
+    {},
+    String.fromCharCode(1) + "https://example.com",
+  ];
+  for (const href of unsafe) {
+    assert.equal(
+      resolveSafeMarkdownHref(href),
+      undefined,
+      `expected unsafe href to be rejected: ${JSON.stringify(href)}`
+    );
+  }
+
+  const safe = [
+    ["https://example.com/a?b=1#c", true],
+    ["http://example.com", true],
+    ["HTTPS://EXAMPLE.COM/Path", true],
+    ["mailto:shankar@example.com", false],
+    ["/account/settings", false],
+    ["/", false],
+    ["#section", false],
+    ["?q=1&x=2", false],
+    ["./docs/page", false],
+    ["../docs", false],
+    ["docs/page.html", false],
+    ["page.html#top", false],
+  ];
+  for (const [href, external] of safe) {
+    const resolved = resolveSafeMarkdownHref(href);
+    assert.equal(resolved, href, `expected safe href preserved: ${href}`);
+    assert.equal(
+      isExternalMarkdownHref(resolved),
+      external,
+      `external flag mismatch for ${href}`
+    );
+  }
+
+  // Surrounding whitespace is trimmed before validation.
+  assert.equal(
+    resolveSafeMarkdownHref("  https://example.com  "),
+    "https://example.com"
+  );
+});
+
+test("env precedence: SHANKARGPT_* valid wins and invalid values never shadow legacy KOPPUGPT_*", async () => {
+  const { firstPositiveIntFromEnv, firstEnumFromEnv, parsePositiveIntEnvValue } =
+    await import("../lib/security/env.ts");
+  const { resolveRateLimitPerMinute } = await import(
+    "../lib/security/rate-limit.ts"
+  );
+
+  assert.equal(parsePositiveIntEnvValue("42"), 42);
+  assert.equal(parsePositiveIntEnvValue("10.9"), 10);
+  assert.equal(parsePositiveIntEnvValue(""), undefined);
+  assert.equal(parsePositiveIntEnvValue("abc"), undefined);
+  assert.equal(parsePositiveIntEnvValue("0"), undefined);
+  assert.equal(parsePositiveIntEnvValue("-3"), undefined);
+  assert.equal(parsePositiveIntEnvValue("Infinity"), undefined);
+  assert.equal(parsePositiveIntEnvValue(undefined), undefined);
+
+  const timeoutNames = [
+    "SHANKARGPT_UPSTREAM_HEADERS_TIMEOUT_MS",
+    "KOPPUGPT_UPSTREAM_HEADERS_TIMEOUT_MS",
+  ];
+  const intCases = [
+    [
+      {
+        SHANKARGPT_UPSTREAM_HEADERS_TIMEOUT_MS: "5000",
+        KOPPUGPT_UPSTREAM_HEADERS_TIMEOUT_MS: "3000",
+      },
+      5000,
+    ],
+    [
+      {
+        SHANKARGPT_UPSTREAM_HEADERS_TIMEOUT_MS: "abc",
+        KOPPUGPT_UPSTREAM_HEADERS_TIMEOUT_MS: "3000",
+      },
+      3000,
+    ],
+    [
+      {
+        SHANKARGPT_UPSTREAM_HEADERS_TIMEOUT_MS: "",
+        KOPPUGPT_UPSTREAM_HEADERS_TIMEOUT_MS: "3000",
+      },
+      3000,
+    ],
+    [
+      {
+        SHANKARGPT_UPSTREAM_HEADERS_TIMEOUT_MS: "0",
+        KOPPUGPT_UPSTREAM_HEADERS_TIMEOUT_MS: "3000",
+      },
+      3000,
+    ],
+    [{ KOPPUGPT_UPSTREAM_HEADERS_TIMEOUT_MS: "3000" }, 3000],
+    [{ SHANKARGPT_UPSTREAM_HEADERS_TIMEOUT_MS: "190000.7" }, 190000],
+    [{}, undefined],
+  ];
+  for (const [env, expected] of intCases) {
+    assert.equal(
+      firstPositiveIntFromEnv(timeoutNames, env),
+      expected,
+      `timeout env mismatch for ${JSON.stringify(env)}`
+    );
+  }
+
+  const earlyNames = ["SHANKARGPT_EARLY_STREAM", "KOPPUGPT_EARLY_STREAM"];
+  const earlyAllowed = ["all", "off", "manual"];
+  const earlyCases = [
+    [{ SHANKARGPT_EARLY_STREAM: "off", KOPPUGPT_EARLY_STREAM: "all" }, "off"],
+    [{ SHANKARGPT_EARLY_STREAM: "bogus", KOPPUGPT_EARLY_STREAM: "off" }, "off"],
+    [{ SHANKARGPT_EARLY_STREAM: "", KOPPUGPT_EARLY_STREAM: "all" }, "all"],
+    [{ SHANKARGPT_EARLY_STREAM: " ALL ", KOPPUGPT_EARLY_STREAM: "off" }, "all"],
+    [{ SHANKARGPT_EARLY_STREAM: "manual", KOPPUGPT_EARLY_STREAM: "off" }, "manual"],
+    [{ KOPPUGPT_EARLY_STREAM: "off" }, "off"],
+    [{}, undefined],
+  ];
+  for (const [env, expected] of earlyCases) {
+    assert.equal(
+      firstEnumFromEnv(earlyNames, earlyAllowed, env),
+      expected,
+      `early-stream env mismatch for ${JSON.stringify(env)}`
+    );
+  }
+
+  // Rate-limit regression: an invalid primary used to shadow a valid
+  // legacy value and silently fall back to the default of 20.
+  assert.equal(
+    resolveRateLimitPerMinute({
+      SHANKARGPT_RATE_LIMIT_PER_MINUTE: "7",
+      KOPPUGPT_RATE_LIMIT_PER_MINUTE: "3",
+    }),
+    7
+  );
+  assert.equal(
+    resolveRateLimitPerMinute({
+      SHANKARGPT_RATE_LIMIT_PER_MINUTE: "abc",
+      KOPPUGPT_RATE_LIMIT_PER_MINUTE: "3",
+    }),
+    3
+  );
+  assert.equal(
+    resolveRateLimitPerMinute({
+      SHANKARGPT_RATE_LIMIT_PER_MINUTE: "",
+      KOPPUGPT_RATE_LIMIT_PER_MINUTE: "3",
+    }),
+    3
+  );
+  assert.equal(resolveRateLimitPerMinute({ KOPPUGPT_RATE_LIMIT_PER_MINUTE: "3" }), 3);
+  assert.equal(resolveRateLimitPerMinute({}), 20);
+  assert.equal(resolveRateLimitPerMinute({ SHANKARGPT_RATE_LIMIT_PER_MINUTE: "0" }), 20);
+});
+
+test("supabase middleware: protected route without cookies still verifies auth and rejects", async () => {
+  const { refreshSessionWithAdapter } = await import(
+    "../lib/supabase/session.ts"
+  );
+
+  const prevUrl = process.env.NEXT_PUBLIC_SUPABASE_URL;
+  const prevKey = process.env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY;
+
+  try {
+    process.env.NEXT_PUBLIC_SUPABASE_URL =
+      "https://ynssaitiglmwcoktlsdr.supabase.co";
+    process.env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY = "sb_publishable_mw_test";
+
+    let createClientCalls = 0;
+    let getUserCalls = 0;
+    const makeClient = () => {
+      createClientCalls += 1;
+      return {
+        auth: {
+          getUser: async () => {
+            getUserCalls += 1;
+            return { data: { user: null }, error: null };
+          },
+        },
+      };
+    };
+    const adapters = pathname => ({
+      pathname,
+      getRequestCookies: () => [],
+      setRequestCookie: () => undefined,
+      createNextResponse: () => ({ kind: "next", status: 200 }),
+      setResponseCookie: () => undefined,
+      createJsonResponse: (body, status) => ({ kind: "json", status, body }),
+      createClient: makeClient,
+    });
+
+    // No sb- cookies on a protected route: the guest skip must NOT apply.
+    const blocked = await refreshSessionWithAdapter(adapters("/account"));
+    assert.equal(blocked.status, 401);
+    assert.equal(createClientCalls, 1);
+    assert.equal(getUserCalls, 1);
+
+    // The same cookie-less guest on a public route still skips auth.
+    createClientCalls = 0;
+    getUserCalls = 0;
+    const guestHome = await refreshSessionWithAdapter(adapters("/"));
+    assert.equal(guestHome.status, 200);
+    assert.equal(createClientCalls, 0);
+    assert.equal(getUserCalls, 0);
+  } finally {
+    if (prevUrl === undefined) delete process.env.NEXT_PUBLIC_SUPABASE_URL;
+    else process.env.NEXT_PUBLIC_SUPABASE_URL = prevUrl;
+    if (prevKey === undefined) delete process.env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY;
+    else process.env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY = prevKey;
+  }
+});
+
 
 

@@ -51,11 +51,50 @@ export const SHANKAR_DOB_ISO = "2008-12-15";
  * Dynamically calculate Shankar Vangaveti's age from his ISO date of birth
  * (2008-12-15). Never store a static hardcoded age.
  */
-export function calculateShankarAge(referenceDate: Date = new Date()): number {
+export const SHANKAR_TIME_ZONE = "Asia/Kolkata";
+
+function isValidDate(value: Date): boolean {
+  return value instanceof Date && Number.isFinite(value.getTime());
+}
+
+export function calculateShankarAge(
+  referenceDate: Date = new Date(),
+  timeZone = SHANKAR_TIME_ZONE
+): number {
   const [birthYear, birthMonth, birthDay] = SHANKAR_DOB_ISO.split("-").map(Number);
-  const year = referenceDate.getUTCFullYear();
-  const month = referenceDate.getUTCMonth() + 1;
-  const day = referenceDate.getUTCDate();
+
+  // Invalid inputs must never throw (Intl.DateTimeFormat throws RangeError
+  // for both an invalid date and an invalid IANA timezone): fall back to
+  // "now" for a bad date and to Asia/Kolkata for a bad/blank timezone.
+  const safeDate = isValidDate(referenceDate) ? referenceDate : new Date();
+  const requestedTimeZone =
+    typeof timeZone === "string" && timeZone.trim() !== ""
+      ? timeZone.trim()
+      : SHANKAR_TIME_ZONE;
+
+  let parts: Intl.DateTimeFormatPart[] | null = null;
+  for (const candidateZone of [requestedTimeZone, SHANKAR_TIME_ZONE]) {
+    try {
+      parts = new Intl.DateTimeFormat("en-CA", {
+        timeZone: candidateZone,
+        year: "numeric",
+        month: "2-digit",
+        day: "2-digit",
+      }).formatToParts(safeDate);
+      break;
+    } catch {
+      parts = null;
+    }
+  }
+
+  const getPart = (type: "year" | "month" | "day", fallback: number) => {
+    const val = Number(parts?.find(p => p.type === type)?.value);
+    return Number.isFinite(val) && parts ? val : fallback;
+  };
+
+  const year = getPart("year", safeDate.getUTCFullYear());
+  const month = getPart("month", safeDate.getUTCMonth() + 1);
+  const day = getPart("day", safeDate.getUTCDate());
 
   let age = year - birthYear;
   if (month < birthMonth || (month === birthMonth && day < birthDay)) {
@@ -176,7 +215,7 @@ const BIRTHDAY_RE =
 const AGE_RE = /\b(how old|current age|his age|shankar'?s age|years old)\b/;
 
 const ORIGIN_IDENTITY_RE =
-  /\b(who is (he|shankar)|from\b|origin|hometown|where (is|does) (he|shankar|the creator) (from|live)|full name|about (him|shankar)|tell me about (him|shankar)|introduce (him|shankar)|personal story)\b/;
+  /\b(who is (he|shankar)|origin|hometown|where (is|was|does) (he|shankar|the creator) (from|live|come from)|from where (is|was|does) (he|shankar|the creator)|(he|shankar|the creator) is from where|is (he|shankar|the creator) from|full name|about (him|shankar)|tell me about (him|shankar)|introduce (him|shankar)|personal story)\b/;
 
 const PERSONALITY_RE =
   /\b(personality|kind of person|what kind|mindset|character|emotional|friendly|considerate|humorous|humor|humour|imaginative|curious|weird|jokes?|unique|different|describe (him|shankar)|describe his personality)\b/;
@@ -386,6 +425,204 @@ function looksLikeShortFollowUp(text: string): boolean {
 const UNRELATED_FIGURE_RE =
   /\b(elon musk|jeff bezos|bill gates|steve jobs|mark zuckerberg|satya nadella|sundar pichai|albert einstein|isaac newton|nikola tesla|ada lovelace|alan turing|spider-?man|batman|superman)\b/;
 
+// --- Third-party subject detection ---------------------------------------
+// Case-insensitive by construction: intro patterns are matched against a
+// lowercased copy, so lowercase ("tell me about virat kohli"), sentence-case
+// ("Tell me about Virat Kohli") and ALL-CAPS ("WHO IS VIRAT KOHLI?") forms
+// are all detected. Declarative/comma-topic subjects are matched against
+// the raw text, where a capitalised name at a sentence start is the signal
+// ("Virat Kohli is a cricketer.", "Virat Kohli, what are his strengths?").
+// Subjects are compared as normalized tokens, so mixed-case project names
+// such as NextByte/ShankarGPT are recognised whole (never truncated).
+
+const THIRD_PARTY_INTRO_RE =
+  /\b(?:about|who\s+(?:is|was)|introduce|biography\s+of|profile\s+of)\s+([a-z0-9][a-z0-9'’-]*(?:\s+[a-z0-9][a-z0-9'’-]*){0,2})/;
+
+const DECLARATIVE_SUBJECT_RE =
+  /(?:^|[.!?]\s+)([A-Z][A-Za-z'’-]*(?:\s+[A-Z][A-Za-z'’-]*){0,2})\s+(?:is|was|are|were|IS|WAS|ARE|WERE)\b/;
+
+const COMMA_TOPIC_SUBJECT_RE =
+  /(?:^|[.!?]\s+)([A-Z][A-Za-z'’-]*(?:\s+[A-Z][A-Za-z'’-]*){0,2})\s*,/;
+
+// Tokens that make a subject Shankar, his projects, or creator-role
+// references ("the creator/founder/developer") — never unrelated.
+const ALLOWED_SUBJECT_TOKENS = new Set([
+  "shankar",
+  "vangaveti",
+  "shankargpt",
+  "nextbyte",
+  "revolve",
+  "wrestle",
+  "ballaladeva",
+  "baahubali",
+  "bahubali",
+]);
+
+const ALLOWED_CREATOR_ROLE_TOKENS = new Set([
+  "creator",
+  "founder",
+  "developer",
+]);
+
+// Fictional-character subjects stay on the existing character path.
+const ALLOWED_CHARACTER_SUBJECTS = new Set([
+  "iron man",
+  "tony stark",
+  "ballaladeva",
+]);
+
+// Pronoun/demonstrative subjects are conversation anchors, not named
+// third parties; they are resolved by the multi-turn anchor logic.
+const PRONOUN_SUBJECT_TOKENS = new Set([
+  "he",
+  "him",
+  "his",
+  "she",
+  "her",
+  "hers",
+  "they",
+  "them",
+  "their",
+  "it",
+  "this",
+  "that",
+  "these",
+  "those",
+]);
+
+// Sentence openers / common words that can never be a person's name, so
+// capitalised sentence starts like "How old is he?" or month names in
+// "December is his birthday month" are not mistaken for a named subject.
+const NON_NAME_SUBJECT_TOKENS = new Set([
+  ...PRONOUN_SUBJECT_TOKENS,
+  "how",
+  "what",
+  "who",
+  "why",
+  "when",
+  "where",
+  "which",
+  "tell",
+  "explain",
+  "describe",
+  "introduce",
+  "give",
+  "list",
+  "compare",
+  "is",
+  "are",
+  "was",
+  "were",
+  "does",
+  "do",
+  "did",
+  "can",
+  "could",
+  "the",
+  "a",
+  "an",
+  "i",
+  "you",
+  "we",
+  "my",
+  "your",
+  "our",
+  "and",
+  "but",
+  "also",
+  "please",
+  "january",
+  "february",
+  "march",
+  "april",
+  "may",
+  "june",
+  "july",
+  "august",
+  "september",
+  "october",
+  "november",
+  "december",
+  "monday",
+  "tuesday",
+  "wednesday",
+  "thursday",
+  "friday",
+  "saturday",
+  "sunday",
+]);
+
+function normalizeSubjectTokens(subject: string): string[] {
+  return subject
+    .toLowerCase()
+    .replace(/[’‘]/g, "'")
+    .split(/\s+/)
+    .map(token =>
+      token
+        .replace(/^[^a-z0-9]+/, "")
+        .replace(/[^a-z0-9]+$/, "")
+        .replace(/'s$/, "")
+        .replace(/'$/, "")
+    )
+    .filter(Boolean);
+}
+
+function isAllowedSubjectTokens(tokens: readonly string[]): boolean {
+  if (tokens.length === 0) return true;
+  // Any allowed token (shankar / vangaveti / shankargpt / nextbyte /
+  // revolve / ...) makes the whole subject a Shankar-side subject.
+  if (tokens.some(token => ALLOWED_SUBJECT_TOKENS.has(token))) return true;
+  if (ALLOWED_CREATOR_ROLE_TOKENS.has(tokens[0])) return true;
+  if (ALLOWED_CHARACTER_SUBJECTS.has(tokens.join(" "))) return true;
+  return false;
+}
+
+/** True when captured subject tokens name someone other than Shankar/projects. */
+function subjectTokensAreUnrelated(tokens: string[]): boolean {
+  const trimmed =
+    tokens[0] === "the" && tokens.length > 1 ? tokens.slice(1) : tokens;
+  if (trimmed.length === 0) return false;
+  if (PRONOUN_SUBJECT_TOKENS.has(trimmed[0])) return false;
+  if (isAllowedSubjectTokens(trimmed)) return false;
+  return true;
+}
+
+/**
+ * Declarative or comma-topic third-party subject at a sentence start,
+ * e.g. "Virat Kohli is a cricketer." / "Virat Kohli, what are ...?".
+ * Only capitalised (or ALL-CAPS) name tokens count, which keeps ordinary
+ * lowercase sentence starts from being treated as proper names.
+ */
+function hasDeclarativeOrCommaTopicSubject(rawText: string): boolean {
+  for (const pattern of [DECLARATIVE_SUBJECT_RE, COMMA_TOPIC_SUBJECT_RE]) {
+    // One match per sentence is enough; stop after the first two matches
+    // to bound work on adversarially long inputs.
+    let checked = 0;
+    for (const match of rawText.matchAll(new RegExp(pattern.source, "g"))) {
+      checked += 1;
+      if (checked > 2) break;
+      const tokens = normalizeSubjectTokens(match[1] ?? "");
+      if (tokens.length === 0) continue;
+      if (NON_NAME_SUBJECT_TOKENS.has(tokens[0])) continue;
+      if (subjectTokensAreUnrelated(tokens)) return true;
+    }
+  }
+  return false;
+}
+
+function hasUnrelatedNamedPerson(rawText: string): boolean {
+  if (!rawText) return false;
+
+  const lowerRaw = rawText.toLowerCase().replace(/[’‘]/g, "'");
+  const introMatch = lowerRaw.match(THIRD_PARTY_INTRO_RE);
+  if (introMatch) {
+    const tokens = normalizeSubjectTokens(introMatch[1] ?? "");
+    if (subjectTokensAreUnrelated(tokens)) return true;
+  }
+
+  return hasDeclarativeOrCommaTopicSubject(rawText);
+}
+
 /**
  * Decide which personal-context sections a conversation needs.
  * Returns null for unrelated conversations (never attaches Shankar's
@@ -394,18 +631,20 @@ const UNRELATED_FIGURE_RE =
 export function selectPersonalSections(
   messages: readonly PersonalContextMessage[]
 ): PersonalSectionId[] | null {
-  const userTexts = messages
-    .filter(message => message.role === "user")
-    .map(message => normalize(message.content));
+  const rawUserMessages = messages.filter(message => message.role === "user");
+  const userTexts = rawUserMessages.map(message => normalize(message.content));
   if (userTexts.length === 0) return null;
 
+  const rawLatest = rawUserMessages[rawUserMessages.length - 1]?.content ?? "";
   const latest = userTexts[userTexts.length - 1];
   if (!latest) return null;
 
-  // Reject queries clearly about another gendered subject ("she/her") or another named figure.
+  // Reject queries clearly about another gendered subject ("she/her"), known figure,
+  // or a newly introduced third-party proper name.
   if (
     (FEMININE_OR_OTHER_SUBJECT_RE.test(latest) ||
-      UNRELATED_FIGURE_RE.test(latest)) &&
+      UNRELATED_FIGURE_RE.test(latest) ||
+      hasUnrelatedNamedPerson(rawLatest)) &&
     !NAME_RE.test(latest)
   ) {
     return null;
@@ -477,10 +716,17 @@ export function selectPersonalSections(
       let anchoredToShankar = false;
       for (let i = userTexts.length - 2; i >= 0; i--) {
         const prior = userTexts[i];
+        // Resolve the NEAREST relevant subject: scanning backwards stops
+        // at the first prior turn that established a different topic or
+        // person (including a generically named third party), instead of
+        // continuing past it to an older Shankar anchor. A prior turn that
+        // also mentions Shankar by name remains eligible as an anchor.
+        const priorRaw = rawUserMessages[i]?.content ?? "";
         if (
           FEMININE_OR_OTHER_SUBJECT_RE.test(prior) ||
           UNRELATED_FIGURE_RE.test(prior) ||
-          (CHARACTER_RE.test(prior) && !CHARACTER_PERSONAL_FRAMING_RE.test(prior))
+          (CHARACTER_RE.test(prior) && !CHARACTER_PERSONAL_FRAMING_RE.test(prior)) ||
+          (hasUnrelatedNamedPerson(priorRaw) && !NAME_RE.test(prior))
         ) {
           break;
         }
@@ -548,8 +794,16 @@ export function renderPersonalContext(
     const title = id.replace(/-/g, " ").toUpperCase();
     const lines = [...PERSONAL_CONTEXT[id]];
     if (id === "birthday" && options?.includeDynamicAge) {
-      const ref = options.referenceDate ?? new Date();
-      const isoToday = ref.toISOString().slice(0, 10);
+      const requestedRef = options.referenceDate ?? new Date();
+      const ref = isValidDate(requestedRef) ? requestedRef : new Date();
+      // The "as of" date uses the same Asia/Kolkata semantics as the age
+      // calculation, so the two can never disagree around IST midnight.
+      const isoToday = new Intl.DateTimeFormat("en-CA", {
+        timeZone: SHANKAR_TIME_ZONE,
+        year: "numeric",
+        month: "2-digit",
+        day: "2-digit",
+      }).format(ref);
       lines.push(
         `Current age (computed dynamically from ${SHANKAR_DOB_ISO} as of ${isoToday}): ${calculateShankarAge(ref)} years old.`
       );
