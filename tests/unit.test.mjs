@@ -2198,3 +2198,56 @@ test("creator profile: combined queries, multi-turn follow-ups, and unrelated is
   }
 });
 
+test("supabase browser client validates public env vars, blocks secret keys, and initializes cleanly", async () => {
+  const {
+    getSupabaseBrowserConfig,
+    isSupabaseConfigured,
+    createSupabaseBrowserClient,
+  } = await import("../lib/supabase/client.ts");
+
+  const prevUrl = process.env.NEXT_PUBLIC_SUPABASE_URL;
+  const prevKey = process.env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY;
+
+  try {
+    delete process.env.NEXT_PUBLIC_SUPABASE_URL;
+    delete process.env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY;
+    assert.equal(isSupabaseConfigured(), false);
+    assert.throws(
+      () => getSupabaseBrowserConfig(),
+      /Missing: NEXT_PUBLIC_SUPABASE_URL, NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY/
+    );
+
+    process.env.NEXT_PUBLIC_SUPABASE_URL = "https://ynssaitiglmwcoktlsdr.supabase.co";
+    process.env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY = "sb_secret_forbidden";
+    assert.equal(isSupabaseConfigured(), false);
+    assert.throws(
+      () => getSupabaseBrowserConfig(),
+      /Unsafe Supabase key configuration/
+    );
+
+    process.env.NEXT_PUBLIC_SUPABASE_URL = "http://example.com";
+    process.env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY = "sb_publishable_test_key";
+    assert.equal(isSupabaseConfigured(), false);
+    assert.throws(
+      () => getSupabaseBrowserConfig(),
+      /HTTPS is required/
+    );
+
+    process.env.NEXT_PUBLIC_SUPABASE_URL = "https://ynssaitiglmwcoktlsdr.supabase.co/";
+    process.env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY = "sb_publishable_test_key";
+    assert.equal(isSupabaseConfigured(), true);
+    assert.deepEqual(getSupabaseBrowserConfig(), {
+      url: "https://ynssaitiglmwcoktlsdr.supabase.co",
+      publishableKey: "sb_publishable_test_key",
+    });
+
+    const client = createSupabaseBrowserClient();
+    assert.equal(typeof client.from, "function");
+    assert.equal(typeof client.auth.getSession, "function");
+  } finally {
+    if (prevUrl === undefined) delete process.env.NEXT_PUBLIC_SUPABASE_URL;
+    else process.env.NEXT_PUBLIC_SUPABASE_URL = prevUrl;
+    if (prevKey === undefined) delete process.env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY;
+    else process.env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY = prevKey;
+  }
+});
