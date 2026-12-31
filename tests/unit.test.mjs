@@ -2285,3 +2285,201 @@ test("supabase initial schema migration enforces non-destructive creation, RLS, 
   assert.ok(lower.includes("(select auth.uid())"));
 });
 
+test("supabase config blocks legacy service_role JWTs and SSR browser/server helpers propagate cookies safely", async () => {
+  const { isUnsafeSupabaseKey, getSupabaseConfig } = await import(
+    "../lib/supabase/config.ts"
+  );
+  const { getSupabaseBrowserClient } = await import("../lib/supabase/client.ts");
+  const { createServerClientWithCookies, verifySupabaseUser } = await import(
+    "../lib/supabase/session.ts"
+  );
+
+  const b64 = obj =>
+    Buffer.from(JSON.stringify(obj))
+      .toString("base64url");
+  const serviceJwt = `${b64({ alg: "HS256", typ: "JWT" })}.${b64({
+    role: "service_role",
+    ref: "ynssaitiglmwcoktlsdr",
+  })}.sig`;
+  const anonJwt = `${b64({ alg: "HS256", typ: "JWT" })}.${b64({
+    role: "anon",
+    ref: "ynssaitiglmwcoktlsdr",
+  })}.sig`;
+
+  assert.equal(isUnsafeSupabaseKey(serviceJwt), true);
+  assert.equal(isUnsafeSupabaseKey(anonJwt), false);
+
+  const prevUrl = process.env.NEXT_PUBLIC_SUPABASE_URL;
+  const prevKey = process.env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY;
+
+  try {
+    process.env.NEXT_PUBLIC_SUPABASE_URL = "https://ynssaitiglmwcoktlsdr.supabase.co";
+    process.env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY = serviceJwt;
+    assert.throws(() => getSupabaseConfig(), /Unsafe Supabase key configuration/);
+
+    process.env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY = "sb_publishable_ssr_test";
+    const browserClient = getSupabaseBrowserClient();
+    assert.equal(typeof browserClient.auth.getUser, "function");
+
+    const stored = [{ name: "sb-test-auth-token", value: "token-1" }];
+    const serverClient = createServerClientWithCookies({
+      getAll: () => stored,
+      set: (name, value) => {
+        const idx = stored.findIndex(c => c.name === name);
+        if (idx >= 0) stored[idx] = { name, value };
+        else stored.push({ name, value });
+      },
+    });
+    assert.equal(typeof serverClient.auth.getUser, "function");
+
+    // Read-only Server Component cookie adapter throwing on set must not crash.
+    const readonlyClient = createServerClientWithCookies({
+      getAll: () => stored,
+      set: () => {
+        throw new Error("Cookies can only be modified in a Server Action or Route Handler");
+      },
+    });
+    assert.equal(typeof readonlyClient.from, "function");
+
+    // verifySupabaseUser relies strictly on auth.getUser(), never getSession().
+    let getUserCalled = 0;
+    let getSessionCalled = 0;
+    const verified = await verifySupabaseUser({
+      auth: {
+        getUser: async () => {
+          getUserCalled += 1;
+          return { data: { user: { id: "user-123" } }, error: null };
+        },
+        getSession: async () => {
+          getSessionCalled += 1;
+          return { data: { session: null }, error: null };
+        },
+      },
+    });
+    assert.equal(verified?.id, "user-123");
+    assert.equal(getUserCalled, 1);
+    assert.equal(getSessionCalled, 0);
+
+    const rejected = await verifySupabaseUser({
+      auth: {
+        getUser: async () => ({
+          data: { user: null },
+          error: new Error("invalid jwt"),
+        }),
+      },
+    });
+    assert.equal(rejected, null);
+  } finally {
+    if (prevUrl === undefined) delete process.env.NEXT_PUBLIC_SUPABASE_URL;
+    else process.env.NEXT_PUBLIC_SUPABASE_URL = prevUrl;
+    if (prevKey === undefined) delete process.env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY;
+    else process.env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY = prevKey;
+  }
+});
+
+test("supabase middleware refreshes cookies via getUser(), protects private routes, and keeps guest '/' and '/api/chat' accessible", async () => {
+  const { refreshSessionWithAdapter, isProtectedPath } = await import(
+    "../lib/supabase/session.ts"
+  );
+
+  assert.equal(isProtectedPath("/"), false);
+  assert.equal(isProtectedPath("/api/chat"), false);
+  assert.equal(isProtectedPath("/account"), true);
+  assert.equal(isProtectedPath("/account/settings"), true);
+
+  const prevUrl = process.env.NEXT_PUBLIC_SUPABASE_URL;
+  const prevKey = process.env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY;
+
+  const runMiddleware = async (pathname, opts = {}) => {
+    const reqCookies = new Map([["sb-access-token", "old-token"]]);
+    const makeNext = () => ({ kind: "next", status: 200, cookies: new Map() });
+    let createClientCalls = 0;
+
+    const response = await refreshSessionWithAdapter({
+      pathname,
+      getRequestCookies: () =>
+        Array.from(reqCookies.entries()).map(([name, value]) => ({ name, value })),
+      setRequestCookie: (name, value) => {
+        reqCookies.set(name, value);
+      },
+      createNextResponse: makeNext,
+      setResponseCookie: (res, cookie) => {
+        res.cookies.set(cookie.name, cookie);
+      },
+      createJsonResponse: (body, status) => ({ kind: "json", status, body }),
+      createClient: (_url, _key, cfg) => {
+        createClientCalls += 1;
+        return {
+          auth: {
+            getUser: async () => {
+              if (opts.refreshCookies) {
+                cfg.cookies.setAll([
+                  { name: "sb-access-token", value: "refreshed-token", options: { httpOnly: true } },
+                ]);
+              }
+              return { data: { user: opts.user ?? null }, error: null };
+            },
+            getSession: async () => {
+              throw new Error("getSession must never be called by middleware");
+            },
+          },
+        };
+      },
+    });
+
+    return { response, reqCookies, createClientCalls };
+  };
+
+  try {
+    // 1. Unconfigured env: "/" and "/api/chat" stay open; "/account" fails closed (503).
+    delete process.env.NEXT_PUBLIC_SUPABASE_URL;
+    delete process.env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY;
+
+    const unconfHome = await runMiddleware("/");
+    assert.equal(unconfHome.response.status, 200);
+    assert.equal(unconfHome.createClientCalls, 0);
+
+    const unconfProtected = await runMiddleware("/account");
+    assert.equal(unconfProtected.response.status, 503);
+
+    // 2. Configured env:
+    process.env.NEXT_PUBLIC_SUPABASE_URL = "https://ynssaitiglmwcoktlsdr.supabase.co";
+    process.env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY = "sb_publishable_mw_test";
+
+    // "/api/chat" and "/api/health" bypass auth lookup completely.
+    const chatRes = await runMiddleware("/api/chat", { user: null });
+    assert.equal(chatRes.response.status, 200);
+    assert.equal(chatRes.createClientCalls, 0);
+
+    // "/" stays accessible for guests while refreshing cookies if returned.
+    const guestHome = await runMiddleware("/", { user: null, refreshCookies: true });
+    assert.equal(guestHome.response.status, 200);
+    assert.equal(guestHome.createClientCalls, 1);
+    assert.equal(guestHome.reqCookies.get("sb-access-token"), "refreshed-token");
+    assert.equal(
+      guestHome.response.cookies.get("sb-access-token")?.value,
+      "refreshed-token"
+    );
+
+    // Protected route blocks unauthenticated visitors (401) and allows verified user (200).
+    const blocked = await runMiddleware("/account", { user: null });
+    assert.equal(blocked.response.status, 401);
+
+    const allowed = await runMiddleware("/account", {
+      user: { id: "user-abc" },
+      refreshCookies: true,
+    });
+    assert.equal(allowed.response.status, 200);
+    assert.equal(
+      allowed.response.cookies.get("sb-access-token")?.value,
+      "refreshed-token"
+    );
+  } finally {
+    if (prevUrl === undefined) delete process.env.NEXT_PUBLIC_SUPABASE_URL;
+    else process.env.NEXT_PUBLIC_SUPABASE_URL = prevUrl;
+    if (prevKey === undefined) delete process.env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY;
+    else process.env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY = prevKey;
+  }
+});
+
+
