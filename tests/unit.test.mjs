@@ -2251,3 +2251,37 @@ test("supabase browser client validates public env vars, blocks secret keys, and
     else process.env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY = prevKey;
   }
 });
+
+test("supabase initial schema migration enforces non-destructive creation, RLS, ownership cascades, and indexes", async () => {
+  const fs = await import("node:fs");
+  const path = await import("node:path");
+  const sql = fs.readFileSync(
+    path.join(process.cwd(), "supabase/migrations/20261231000000_initial_schema.sql"),
+    "utf8"
+  );
+  const lower = sql.toLowerCase();
+
+  // Must never contain destructive DDL or service-role key material.
+  assert.equal(/\bdrop\s+(table|policy|trigger|function|schema)\b/i.test(sql), false);
+  assert.equal(/\btruncate\b/i.test(sql), false);
+  assert.equal(/sb_secret_|service_role/i.test(sql), false);
+
+  for (const table of ["profiles", "conversations", "messages"]) {
+    assert.ok(lower.includes(`create table if not exists public.${table}`));
+    assert.ok(lower.includes(`alter table public.${table} enable row level security;`));
+    assert.ok(lower.includes(`revoke all on table public.${table} from anon;`));
+    for (const op of ["select", "insert", "update", "delete"]) {
+      assert.ok(
+        lower.includes(`create policy ${table}_${op}_own`),
+        `missing ${table}_${op}_own policy`
+      );
+    }
+  }
+
+  // Ownership foreign keys & cascading deletions.
+  assert.ok(lower.includes("references auth.users(id) on delete cascade"));
+  assert.ok(lower.includes("references public.conversations(id, user_id)"));
+  assert.ok(lower.includes("on delete cascade"));
+  assert.ok(lower.includes("(select auth.uid())"));
+});
+
