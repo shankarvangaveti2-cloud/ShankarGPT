@@ -134,6 +134,14 @@ export async function refreshSessionWithAdapter<TResponse>(
     return response;
   }
 
+  const requestCookies = adapter.getRequestCookies();
+  const hasAuthCookie = requestCookies.some(c => c.name.startsWith("sb-"));
+
+  // Guest visitors on public routes without Supabase cookies skip unnecessary auth round-trips.
+  if (!protectedRoute && !hasAuthCookie) {
+    return response;
+  }
+
   const { url, publishableKey } = getSupabaseConfig();
   const makeClient = adapter.createClient ?? createServerClient;
 

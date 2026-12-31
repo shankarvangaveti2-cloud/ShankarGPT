@@ -192,9 +192,3 @@ export function verifyProviderAccountFreeTier(provider: ProviderId): boolean {
   }
 }
 
-// Legacy export retained for any internal references.
-export const aiConfig = {
-  get baseURL() {
-    return getProviderBaseUrl("nvidia");
-  },
-};

@@ -197,11 +197,13 @@ const MARKDOWN_COMPONENTS: Components = {
     <CodeBlock onCopyText={copyTextToClipboard}>{children}</CodeBlock>
   ),
   a: ({ href, children, ...props }) => {
-    const isExternal =
-      typeof href === "string" && /^https?:\/\//i.test(href);
+    const rawHref = typeof href === "string" ? href.trim() : "";
+    const isSafeHref =
+      /^(https?:\/\/|mailto:|\/|#)/i.test(rawHref);
+    const isExternal = /^https?:\/\//i.test(rawHref);
     return (
       <a
-        href={href}
+        href={isSafeHref ? rawHref : undefined}
         {...(isExternal
           ? { target: "_blank", rel: "noopener noreferrer" }
           : {})}
@@ -1546,9 +1548,9 @@ export default function Home() {
         signal: controller.signal
       });
 
-      // The server resolves the selected category to an actual NVIDIA
-      // model ID from its own allowlist and reports it here; the client
-      // never supplies a model ID. Read this before the ok check so
+      // The server resolves the selected mode to an allowlisted
+      // free-tier model and reports attribution headers; the client
+      // never supplies a raw model ID. Read this before the ok check so
       // failed responses are attributed to the attempted model as well.
       const headerModelId =
         response.headers.get("x-shankargpt-model-id")?.trim() || undefined;

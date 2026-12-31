@@ -51,11 +51,26 @@ export const SHANKAR_DOB_ISO = "2008-12-15";
  * Dynamically calculate Shankar Vangaveti's age from his ISO date of birth
  * (2008-12-15). Never store a static hardcoded age.
  */
-export function calculateShankarAge(referenceDate: Date = new Date()): number {
+export function calculateShankarAge(
+  referenceDate: Date = new Date(),
+  timeZone = "Asia/Kolkata"
+): number {
   const [birthYear, birthMonth, birthDay] = SHANKAR_DOB_ISO.split("-").map(Number);
-  const year = referenceDate.getUTCFullYear();
-  const month = referenceDate.getUTCMonth() + 1;
-  const day = referenceDate.getUTCDate();
+  const parts = new Intl.DateTimeFormat("en-CA", {
+    timeZone,
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+  }).formatToParts(referenceDate);
+
+  const getPart = (type: "year" | "month" | "day", fallback: number) => {
+    const val = Number(parts.find(p => p.type === type)?.value);
+    return Number.isFinite(val) ? val : fallback;
+  };
+
+  const year = getPart("year", referenceDate.getUTCFullYear());
+  const month = getPart("month", referenceDate.getUTCMonth() + 1);
+  const day = getPart("day", referenceDate.getUTCDate());
 
   let age = year - birthYear;
   if (month < birthMonth || (month === birthMonth && day < birthDay)) {
@@ -176,7 +191,7 @@ const BIRTHDAY_RE =
 const AGE_RE = /\b(how old|current age|his age|shankar'?s age|years old)\b/;
 
 const ORIGIN_IDENTITY_RE =
-  /\b(who is (he|shankar)|from\b|origin|hometown|where (is|does) (he|shankar|the creator) (from|live)|full name|about (him|shankar)|tell me about (him|shankar)|introduce (him|shankar)|personal story)\b/;
+  /\b(who is (he|shankar)|origin|hometown|where (is|was|does) (he|shankar|the creator) (from|live)|full name|about (him|shankar)|tell me about (him|shankar)|introduce (him|shankar)|personal story)\b/;
 
 const PERSONALITY_RE =
   /\b(personality|kind of person|what kind|mindset|character|emotional|friendly|considerate|humorous|humor|humour|imaginative|curious|weird|jokes?|unique|different|describe (him|shankar)|describe his personality)\b/;
@@ -386,6 +401,31 @@ function looksLikeShortFollowUp(text: string): boolean {
 const UNRELATED_FIGURE_RE =
   /\b(elon musk|jeff bezos|bill gates|steve jobs|mark zuckerberg|satya nadella|sundar pichai|albert einstein|isaac newton|nikola tesla|ada lovelace|alan turing|spider-?man|batman|superman)\b/;
 
+const THIRD_PARTY_INTRO_RE =
+  /\b(?:[Aa]bout|[Ww]ho (?:is|was)|[Ii]ntroduce|[Bb]iography of|[Pp]rofile of)\s+([A-Z][a-z]+(?:\s+[A-Z][a-z]+){0,2})/;
+
+const ALLOWED_CAPITALIZED_SUBJECTS = new Set([
+  "Shankar",
+  "Shankar Vangaveti",
+  "Vangaveti",
+  "ShankarGPT",
+  "REVOLVE",
+  "REVOLVE CODE",
+  "NextByte",
+  "WRESTLE ARENA",
+  "Iron Man",
+  "Tony Stark",
+  "Ballaladeva",
+]);
+
+function hasUnrelatedNamedPerson(rawText: string): boolean {
+  const match = rawText.match(THIRD_PARTY_INTRO_RE);
+  if (!match) return false;
+  const subject = match[1].trim();
+  if (ALLOWED_CAPITALIZED_SUBJECTS.has(subject)) return false;
+  return !/\bshankar\b/i.test(subject);
+}
+
 /**
  * Decide which personal-context sections a conversation needs.
  * Returns null for unrelated conversations (never attaches Shankar's
@@ -394,18 +434,20 @@ const UNRELATED_FIGURE_RE =
 export function selectPersonalSections(
   messages: readonly PersonalContextMessage[]
 ): PersonalSectionId[] | null {
-  const userTexts = messages
-    .filter(message => message.role === "user")
-    .map(message => normalize(message.content));
+  const rawUserMessages = messages.filter(message => message.role === "user");
+  const userTexts = rawUserMessages.map(message => normalize(message.content));
   if (userTexts.length === 0) return null;
 
+  const rawLatest = rawUserMessages[rawUserMessages.length - 1]?.content ?? "";
   const latest = userTexts[userTexts.length - 1];
   if (!latest) return null;
 
-  // Reject queries clearly about another gendered subject ("she/her") or another named figure.
+  // Reject queries clearly about another gendered subject ("she/her"), known figure,
+  // or a newly introduced third-party proper name.
   if (
     (FEMININE_OR_OTHER_SUBJECT_RE.test(latest) ||
-      UNRELATED_FIGURE_RE.test(latest)) &&
+      UNRELATED_FIGURE_RE.test(latest) ||
+      hasUnrelatedNamedPerson(rawLatest)) &&
     !NAME_RE.test(latest)
   ) {
     return null;

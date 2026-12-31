@@ -1982,8 +1982,9 @@ test("chatRequestSchema rejects client-supplied system-role injection attempts",
 
 test("creator profile: birthday, DOB formats, and dynamic age calculation", () => {
   assert.equal(SHANKAR_DOB_ISO, "2008-12-15");
-  assert.equal(calculateShankarAge(new Date("2026-12-14T23:59:59Z")), 17);
-  assert.equal(calculateShankarAge(new Date("2026-12-15T00:00:00Z")), 18);
+  // Dec 14 18:29:59Z = Dec 14 23:59:59 IST -> 17; Dec 14 18:30:00Z = Dec 15 00:00:00 IST -> 18.
+  assert.equal(calculateShankarAge(new Date("2026-12-14T18:29:59Z")), 17);
+  assert.equal(calculateShankarAge(new Date("2026-12-14T18:30:00Z")), 18);
   assert.equal(calculateShankarAge(new Date("2027-06-01T12:00:00Z")), 18);
 
   const dobOnly = selectPersonalContext(
@@ -2474,6 +2475,20 @@ test("supabase middleware refreshes cookies via getUser(), protects private rout
       allowed.response.cookies.get("sb-access-token")?.value,
       "refreshed-token"
     );
+
+    // Public "/" without sb- cookies skips auth.getUser() round-trip.
+    const noCookieHome = await refreshSessionWithAdapter({
+      pathname: "/",
+      getRequestCookies: () => [],
+      setRequestCookie: () => undefined,
+      createNextResponse: () => ({ kind: "next", status: 200 }),
+      setResponseCookie: () => undefined,
+      createJsonResponse: (body, status) => ({ kind: "json", status, body }),
+      createClient: () => {
+        throw new Error("should not call createClient when guest has no sb- cookies");
+      },
+    });
+    assert.equal(noCookieHome.status, 200);
   } finally {
     if (prevUrl === undefined) delete process.env.NEXT_PUBLIC_SUPABASE_URL;
     else process.env.NEXT_PUBLIC_SUPABASE_URL = prevUrl;
@@ -2481,5 +2496,20 @@ test("supabase middleware refreshes cookies via getUser(), protects private rout
     else process.env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY = prevKey;
   }
 });
+
+test("personal context does not leak on arbitrary capitalized third-party names or bare 'from'", () => {
+  for (const query of [
+    "Tell me about Virat Kohli. What are his strengths?",
+    "Who is Narendra Modi? Where is he from?",
+    "How does he get from London to Paris?",
+  ]) {
+    assert.equal(
+      selectPersonalSections([{ role: "user", content: query }]),
+      null,
+      `expected null for unrelated query: ${query}`
+    );
+  }
+});
+
 
 

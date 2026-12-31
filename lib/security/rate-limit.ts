@@ -86,7 +86,10 @@ export function createMemoryRateLimiter(options: {
 }
 
 const limitPerMinute = (() => {
-  const parsed = Number(process.env.KOPPUGPT_RATE_LIMIT_PER_MINUTE);
+  const raw =
+    process.env.SHANKARGPT_RATE_LIMIT_PER_MINUTE ??
+    process.env.KOPPUGPT_RATE_LIMIT_PER_MINUTE;
+  const parsed = Number(raw);
   return Number.isFinite(parsed) && parsed > 0
     ? Math.floor(parsed)
     : 20;

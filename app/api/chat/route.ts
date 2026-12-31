@@ -63,23 +63,38 @@ function logChatTiming(fields: Record<string, unknown>) {
 //   never extends it.
 // All three can be overridden per-deployment (and in tests) via
 // environment; invalid/non-positive values fall back to defaults.
-function timeoutFromEnv(name: string, fallback: number): number {
-  const parsed = Number(process.env[name]);
-  return Number.isFinite(parsed) && parsed > 0
-    ? Math.floor(parsed)
-    : fallback;
+function timeoutFromEnv(
+  names: readonly string[],
+  fallback: number
+): number {
+  for (const name of names) {
+    const parsed = Number(process.env[name]);
+    if (Number.isFinite(parsed) && parsed > 0) {
+      return Math.floor(parsed);
+    }
+  }
+  return fallback;
 }
 
 const UPSTREAM_HEADERS_TIMEOUT_MS = timeoutFromEnv(
-  "KOPPUGPT_UPSTREAM_HEADERS_TIMEOUT_MS",
+  [
+    "SHANKARGPT_UPSTREAM_HEADERS_TIMEOUT_MS",
+    "KOPPUGPT_UPSTREAM_HEADERS_TIMEOUT_MS",
+  ],
   180_000
 );
 const UPSTREAM_IDLE_TIMEOUT_MS = timeoutFromEnv(
-  "KOPPUGPT_UPSTREAM_IDLE_TIMEOUT_MS",
+  [
+    "SHANKARGPT_UPSTREAM_IDLE_TIMEOUT_MS",
+    "KOPPUGPT_UPSTREAM_IDLE_TIMEOUT_MS",
+  ],
   120_000
 );
 const UPSTREAM_OVERALL_TIMEOUT_MS = timeoutFromEnv(
-  "KOPPUGPT_UPSTREAM_OVERALL_TIMEOUT_MS",
+  [
+    "SHANKARGPT_UPSTREAM_OVERALL_TIMEOUT_MS",
+    "KOPPUGPT_UPSTREAM_OVERALL_TIMEOUT_MS",
+  ],
   300_000
 );
 
@@ -90,7 +105,10 @@ const UPSTREAM_OVERALL_TIMEOUT_MS = timeoutFromEnv(
 // uses a first-content budget: an explicit model choice keeps the
 // generous phased timeouts above.
 const AUTO_FIRST_CONTENT_TIMEOUT_MS = (() => {
-  const parsed = Number(process.env.KOPPUGPT_AUTO_FIRST_CONTENT_TIMEOUT_MS);
+  const raw =
+    process.env.SHANKARGPT_AUTO_FIRST_CONTENT_TIMEOUT_MS ??
+    process.env.KOPPUGPT_AUTO_FIRST_CONTENT_TIMEOUT_MS;
+  const parsed = Number(raw);
   return Number.isFinite(parsed) && parsed > 0
     ? Math.floor(parsed)
     : undefined;
@@ -105,9 +123,13 @@ const AUTO_FIRST_CONTENT_TIMEOUT_MS = (() => {
 // arrive and chunks forwarded immediately. Operators may also opt in to
 // early streaming for Auto ("all") - which sacrifices the pre-content
 // fallback - or restore the original behaviour everywhere ("off").
-//   KOPPUGPT_EARLY_STREAM=off|manual|all   (default: manual)
+//   SHANKARGPT_EARLY_STREAM / KOPPUGPT_EARLY_STREAM=off|manual|all (default: manual)
 const EARLY_STREAM = (() => {
-  const value = (process.env.KOPPUGPT_EARLY_STREAM ?? "manual")
+  const value = (
+    process.env.SHANKARGPT_EARLY_STREAM ??
+    process.env.KOPPUGPT_EARLY_STREAM ??
+    "manual"
+  )
     .trim()
     .toLowerCase();
   return value === "all" || value === "off" ? value : "manual";
