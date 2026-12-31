@@ -26,6 +26,10 @@ import {
 } from "@/lib/storage";
 import type { FolderView } from "@/lib/storage";
 import {
+  isExternalMarkdownHref,
+  resolveSafeMarkdownHref,
+} from "@/lib/security/markdown-url";
+import {
   generateConversationTitle,
   MAX_CONVERSATION_TITLE_LENGTH,
   limitConversationTitle,
@@ -197,17 +201,19 @@ const MARKDOWN_COMPONENTS: Components = {
     <CodeBlock onCopyText={copyTextToClipboard}>{children}</CodeBlock>
   ),
   a: ({ href, children, ...props }) => {
-    const rawHref = typeof href === "string" ? href.trim() : "";
-    const isSafeHref =
-      /^(https?:\/\/|mailto:|\/|#)/i.test(rawHref);
-    const isExternal = /^https?:\/\//i.test(rawHref);
+    // Default-deny allowlist (lib/security/markdown-url): unsafe schemes,
+    // protocol-relative and backslash URLs render without an href.
+    // Incoming props are spread FIRST so they can never override the
+    // validated href/target/rel attributes set explicitly below.
+    const safeHref = resolveSafeMarkdownHref(href);
+    const isExternal = safeHref !== undefined && isExternalMarkdownHref(safeHref);
     return (
       <a
-        href={isSafeHref ? rawHref : undefined}
+        {...props}
+        href={safeHref}
         {...(isExternal
           ? { target: "_blank", rel: "noopener noreferrer" }
           : {})}
-        {...props}
       >
         {children}
       </a>

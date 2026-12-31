@@ -13,6 +13,7 @@
 // during a Redis outage instead of failing open completely.
 
 import { createHash } from "node:crypto";
+import { firstPositiveIntFromEnv } from "./env.ts";
 
 export interface RateLimitResult {
   success: boolean;
@@ -85,15 +86,26 @@ export function createMemoryRateLimiter(options: {
   };
 }
 
-const limitPerMinute = (() => {
-  const raw =
-    process.env.SHANKARGPT_RATE_LIMIT_PER_MINUTE ??
-    process.env.KOPPUGPT_RATE_LIMIT_PER_MINUTE;
-  const parsed = Number(raw);
-  return Number.isFinite(parsed) && parsed > 0
-    ? Math.floor(parsed)
-    : 20;
-})();
+/**
+ * Requests allowed per IP per minute. Precedence: SHANKARGPT_* first,
+ * then legacy KOPPUGPT_*, then the default of 20. An empty/invalid
+ * primary value never shadows a valid legacy value.
+ */
+export function resolveRateLimitPerMinute(
+  env: Readonly<Record<string, string | undefined>> = process.env
+): number {
+  return (
+    firstPositiveIntFromEnv(
+      [
+        "SHANKARGPT_RATE_LIMIT_PER_MINUTE",
+        "KOPPUGPT_RATE_LIMIT_PER_MINUTE",
+      ],
+      env
+    ) ?? 20
+  );
+}
+
+const limitPerMinute = resolveRateLimitPerMinute();
 
 const memoryLimiter = createMemoryRateLimiter({
   limit: limitPerMinute,
